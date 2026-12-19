@@ -32,8 +32,8 @@ These decisions apply to every phase.
 4. **Collision detection once per step**, with a margin. Neighbour lists are reused across all substeps
    (SmallSteps §4.2, Flex §9).
 5. **Phase = group id + flags** (self-collide, fluid). The phase decides which contacts are generated (Flex §3).
-6. **GPU data layout:** particles are sorted by grid cell (Flex §9). Contacts and density are solved per
-   particle (gather, no atomics). Static constraints scatter with fixed-point `InterlockedAdd` (Flex Alg. 2/3).
+6. **GPU data layout:** the neighbour grid sorts particle indices by cell (Flex §9); particle data keeps its slot
+   (see the phase 2 notes). Contacts and density are solved per particle (gather, no atomics). Static constraints scatter with fixed-point `InterlockedAdd` (Flex Alg. 2/3).
 7. **Dynamic particle allocation from the start.** Emitters, tearing and spawning need it.
 8. **Assets vs. actors.** Expensive preprocessing (voxelization, SDF, cloth topology, tethers) is baked in the
    editor into ScriptableObjects. Actors only instantiate them at runtime.
@@ -84,14 +84,55 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 - With constraint averaging, the stored λ is larger than the impulse actually applied to particles with several
   constraints. Force estimates (SmallSteps Fig. 4) and tearing in phase 4 must account for this.
 
-### Phase 2: Neighbour search, particle contacts, friction → granular materials
+### Phase 2: Neighbour search, particle contacts, friction → granular materials ✅
 
-- Sorted hash grid (Flex §9): unbounded domain, integer cell coordinates hashed into a fixed-size table sized by
-  the particle capacity; counting sort, cell start/end, particle reordering, neighbour lists with margin
-- Contact constraint `|x_ij| − r ≥ 0` (Flex Eq. 22) with phase filtering
-- Position-based static and kinetic friction (Flex Eq. 23–25)
+- [x] Sorted hash grid (Flex §9): unbounded domain, integer cell coordinates hashed into a fixed-size table sized by
+  the particle capacity; counting sort with a GPU prefix sum, cell start/end, neighbour lists with margin
+- [ ] Physical particle reordering by cell (deferred, see notes)
+- [x] Contact constraint `|x_ij| − 2r ≥ 0` (Flex Eq. 22) with phase filtering, solved per particle (gather)
+- [x] Position-based static and kinetic friction (Flex Eq. 23–25), for particle contacts and the ground plane
+- [x] Stack mass scaling (Flex Eq. 21), pulled forward from phase 5
+- [x] Sample scene `Samples/Scenes/02_SandCastle.unity` (F toggles friction, R rebuilds)
 
 **Acceptance:** sand castle keeps a steep angle of repose (Flex Fig. 11).
+- [x] 1806 particles, 300 frames (`SandCastleTests`, bounds fixed before the first run): with friction the slope
+  atan(H/R95) stays at 62.0° (bound ≥ 30°) and the pile is at rest (0.009 m/s, bound < 0.1 m/s); without friction it
+  flows apart to 0.5° (bound < 15°). No NaN, no ground penetration, total energy never increases, largest pair
+  overlap 0.12 mm. Stable for 900 frames with three different jitter seeds.
+- [x] Contact and friction tests against values derived from the discrete update: Coulomb slide on the ground
+  (0.508 m, expected 0.510 m), incline below and above the friction angle (2.413 m/s, expected 2.412 m/s), a column
+  of ten particles at the Jacobi equilibrium (6.88 mm compression, expected 6.90 mm), mass-weighted separation with
+  bounded speed, phase filter, neighbour lists equal to brute force in two clusters 9 km apart
+
+**Notes:**
+- **Friction anchors.** Measured per substep, the friction of a stack can only respond to the sideways push of the
+  normal corrections one substep later; with Jacobi averaging only part of it is removed, the rest becomes velocity
+  and is never restored. Stacks creep and every tested castle (8 to 64 substeps, also with μ = 2) collapsed within
+  a few seconds. Contacts that already touched at the start of the step are now anchored at the step start, like
+  the frictional attachment of SmallSteps Eq. 11, whose anchors are fixed when contacts are generated once per
+  step. Contacts that form during the step keep the substep anchor, otherwise friction would undo the flight before
+  a landing and throw particles backwards. The ground keeps the substep anchor: it is solved after the contacts and
+  sees their push within the same substep. Side effect: when a slide on a resting particle contact ends, static
+  friction pulls back by at most μs times the penetration depth (a fraction of a millimetre).
+- **Tall stacks need substeps or mass scaling.** Jacobi propagates support one particle per substep, so a
+  15-layer castle at 8 substeps is soft: the top falls about 3 cm into the stack, bounces, and the tilted columns
+  are kicked sideways (Flex §5.2). The sample and the test use 16 substeps and stack mass scaling k = 5 /m. With the
+  defaults (8 substeps, k = 0) the castle slumps to about 30° within ten seconds. Mass scaling above k ≈ 10 /m added
+  energy and is not recommended. `stackMassScale` defaults to 0 because it breaks momentum conservation between
+  particles at different heights.
+- **Depenetration speed now defaults to 1 m/s** (was 10). Neighbour lists are built once per step, so particles
+  that approach each other faster than the margin per step miss contacts and overlap. Resolving that at 10 m/s
+  added energy: a frictionless collapse at 16 substeps gained 880 % energy and threw particles at 27 m/s. With
+  1 m/s the energy never increases and the fastest particle stays below the free-fall speed.
+- **Particle sleeping** (Flex Eq. 14) was tried against the remaining creep and rejected for now: resetting a
+  particle to its step start while its neighbours moved creates overlap and visible popping.
+- **No physical reordering.** The grid sorts slot indices; particle data stays in its stable slot. Reordering
+  would need a remap of every constraint and actor on each sort, and its benefit (cache locality) cannot be
+  measured here because Metal reports no GPU time to the solver. Revisit with a frame capture once scenes are large.
+- **Neighbour lists** hold up to 64 entries per particle (256 B); the true count is stored, so an overflow is
+  detectable. The margin is capped at 1.5 r, which keeps dense packings at about 32 candidates.
+- A neighbour is accepted only from the grid cell it lies in, so cells that share a hash bucket list no pair twice.
+- The order inside a hash bucket depends on GPU atomics, so runs are not bit-for-bit reproducible.
 
 ### Phase 3: Kinematic colliders
 
@@ -123,7 +164,8 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 - Shape matching with a parallel reduction per body and polar decomposition (Flex Eq. 15–16).
   The body transform is written to a buffer and the mesh is rendered with instancing.
 - SDF contacts against interlocking, with the boundary particle special case (Flex Eq. 17–20)
-- Mass scaling e^(−kh) for stable stacks (Flex Eq. 21)
+- Mass scaling e^(−kh) for stable stacks (Flex Eq. 21): available since phase 2 as `stackMassScale`; tune it for
+  rigid stacks
 - Soft bodies through stiffness < 1 and plasticity (Flex §5.3, Tutorial 5.11.5);
   later region-based shape matching (Tutorial 5.11.2)
 
@@ -174,7 +216,8 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 
 ### Phase 9: Polish and extensions
 
-- Particle sleeping (Flex Eq. 14); pre-stabilization (Flex §4.4) only if needed
+- Particle sleeping (Flex Eq. 14), without the popping seen in phase 2; pre-stabilization (Flex §4.4) only if
+  needed
 - Oriented particles and ellipsoid collision (Tutorial 5.11.4)
 - Tetrahedral FEM / strain based dynamics (Tutorial 5.8)
 - Cosserat rods for torsion (Tutorial 5.8.3)
@@ -198,6 +241,9 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
   physically accurate (Flex §11).
 - **Fixed radius:** the size ratio between the smallest and largest feature is about 1:10 (Flex §5).
 - **Collision detection once per step:** fast objects can miss contacts, so the margin is exposed as a parameter.
+  Missed contacts are resolved at the depenetration speed in the next step.
+- **Jacobi stacks** are soft at low substep counts: support travels one particle per substep (Flex §5.2). Tall
+  piles need more substeps or stack mass scaling.
 
 ## Project layout
 
@@ -207,7 +253,8 @@ Folders appear once they have content.
 Assets/unified-solver/
   Papers/       reference papers
   Runtime/      solver library (UnifiedSolver.Runtime)
-    Core/         solver, core, settings, clock, profiling
+    Core/         solver, core, settings, clock, profiling, GPU prefix sum
+    Collision/    neighbour grid
     Particles/    particle state, phase, slot allocator
     Constraints/  constraint types and their GPU storage
     Rendering/    particle renderer
@@ -218,4 +265,4 @@ Assets/unified-solver/
   Tests/        EditMode tests (UnifiedSolver.Tests.EditMode)
 ```
 
-Planned for later phases: `Runtime/Collision`, `Runtime/Actors`, `Runtime/Assets`.
+Planned for later phases: `Runtime/Actors`, `Runtime/Assets`.

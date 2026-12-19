@@ -1,0 +1,79 @@
+// Exclusive prefix sum over uint, in place. Each group scans one block of SCAN_BLOCK elements in shared memory
+// (work-efficient up-sweep / down-sweep) and writes the block total to _BlockSums. GpuScan scans the block totals
+// recursively and adds them back with AddBlockOffsets.
+
+#pragma kernel ScanBlocks
+#pragma kernel AddBlockOffsets
+
+#define SCAN_THREADS 256
+#define SCAN_BLOCK (SCAN_THREADS * 2)
+
+RWStructuredBuffer<uint> _ScanData;
+RWStructuredBuffer<uint> _BlockSums;
+StructuredBuffer<uint> _BlockOffsets;
+uint _ScanCount;
+
+groupshared uint sharedData[SCAN_BLOCK];
+
+[numthreads(SCAN_THREADS, 1, 1)]
+void ScanBlocks(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
+{
+    uint t = threadId.x;
+    uint base = groupId.x * SCAN_BLOCK;
+    uint a = base + 2 * t;
+    uint b = a + 1;
+    sharedData[2 * t] = a < _ScanCount ? _ScanData[a] : 0;
+    sharedData[2 * t + 1] = b < _ScanCount ? _ScanData[b] : 0;
+
+    // Up-sweep: build partial sums in place.
+    uint offset = 1;
+    for (uint d = SCAN_BLOCK >> 1; d > 0; d >>= 1)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        if (t < d)
+        {
+            uint ai = offset * (2 * t + 1) - 1;
+            uint bi = offset * (2 * t + 2) - 1;
+            sharedData[bi] += sharedData[ai];
+        }
+        offset <<= 1;
+    }
+
+    if (t == 0)
+    {
+        _BlockSums[groupId.x] = sharedData[SCAN_BLOCK - 1];
+        sharedData[SCAN_BLOCK - 1] = 0;
+    }
+
+    // Down-sweep: turn the partial sums into an exclusive scan.
+    for (uint e = 1; e < SCAN_BLOCK; e <<= 1)
+    {
+        offset >>= 1;
+        GroupMemoryBarrierWithGroupSync();
+        if (t < e)
+        {
+            uint ai = offset * (2 * t + 1) - 1;
+            uint bi = offset * (2 * t + 2) - 1;
+            uint left = sharedData[ai];
+            sharedData[ai] = sharedData[bi];
+            sharedData[bi] += left;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (a < _ScanCount)
+        _ScanData[a] = sharedData[2 * t];
+    if (b < _ScanCount)
+        _ScanData[b] = sharedData[2 * t + 1];
+}
+
+[numthreads(SCAN_THREADS, 1, 1)]
+void AddBlockOffsets(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
+{
+    uint offset = _BlockOffsets[groupId.x];
+    uint a = groupId.x * SCAN_BLOCK + 2 * threadId.x;
+    if (a < _ScanCount)
+        _ScanData[a] += offset;
+    if (a + 1 < _ScanCount)
+        _ScanData[a + 1] += offset;
+}

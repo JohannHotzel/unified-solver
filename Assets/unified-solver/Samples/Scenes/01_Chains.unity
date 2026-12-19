@@ -530,7 +530,11 @@ MonoBehaviour:
     particleRadius: 0.05
     gravity: {x: 0, y: -9.81, z: 0}
     groundPlane: 1
-    maxDepenetrationSpeed: 10
+    maxDepenetrationSpeed: 1
+    collisionMargin: 0.5
+    staticFriction: 0.5
+    dynamicFriction: 0.4
+    stackMassScale: 0
   autoSimulate: 1
 --- !u!4 &1828562368
 Transform:

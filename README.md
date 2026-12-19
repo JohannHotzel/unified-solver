@@ -18,7 +18,10 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
 ## Getting started
 
 1. Clone the repository and open it as a Unity project.
-2. Open `Assets/unified-solver/Samples/Scenes/01_Chains.unity` and press Play. R rebuilds the chains.
+2. Open a sample scene in `Assets/unified-solver/Samples/Scenes/` and press Play:
+   - `01_Chains`: chains with different compliance, a driven anchor and a loose rope. R rebuilds.
+   - `02_SandCastle`: a castle of self-colliding particles that keeps its shape through friction (Flex Fig. 11).
+     F toggles friction, R rebuilds.
 3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
    `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
 
@@ -38,6 +41,10 @@ core.AddDistanceConstraint(new DistanceConstraint(slots[0], slots[1], restLength
 ```
 
 A new core starts empty, so re-create particles in `Solver.CoreCreated` (see `ChainsSample`).
+
+Particles collide when their groups differ, or when both have the self-collide flag
+(`ParticlePhase.Make(group, ParticlePhase.SelfCollide)`). Contacts use one particle radius per solver
+(`SolverSettings.particleRadius`) and the friction coefficients in `SolverSettings`.
 
 ## Project layout
 

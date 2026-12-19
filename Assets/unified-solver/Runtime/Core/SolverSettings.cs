@@ -18,10 +18,16 @@ namespace UnifiedSolver
         public const float MinRelaxation = 1f;
         public const float MaxRelaxation = 2f;
         public const int MaxStepsLimit = 8;
-        public const int MaxParticleCapacity = 1 << 22;
+        // Neighbour lists take 256 bytes per particle, so 1M particles already need 256 MB for them.
+        public const int MaxParticleCapacity = 1 << 20;
         public const float MinParticleRadius = 1e-3f;
         public const float MaxParticleRadius = 1f;
         public const float MaxDepenetrationSpeedLimit = 1000f;
+        public const float MaxCollisionMargin = 1.5f;
+        public const float MaxFriction = 2f;
+        public const float MaxStackMassScale = 100f;
+
+        public const float DefaultMaxDepenetrationSpeed = 1f;
 
         static readonly Vector3 DefaultGravity = new(0f, -9.81f, 0f);
 
@@ -62,13 +68,38 @@ namespace UnifiedSolver
         [Tooltip("Collide particles with the plane y = 0 of the solver space.")]
         public bool groundPlane = true;
 
+        // 1 m/s by default: overlap that is resolved faster turns into visible popping. Overlap also appears when a
+        // contact was missed because particles approached each other by more than the collision margin within one
+        // step; resolving it at 10 m/s added energy to fast granular flows.
         [Tooltip("Speed in m/s at which overlap that exists at the start of a substep is resolved (Small Steps Eq. 10). " +
             "Small values separate overlapping particles gently.")]
         [Min(0f)]
-        public float maxDepenetrationSpeed = 10f;
+        public float maxDepenetrationSpeed = DefaultMaxDepenetrationSpeed;
+
+        [Tooltip("Extra search distance for particle contacts, in particle radii. Neighbours are found once per step " +
+            "and reused by all substeps, so the margin must cover how far two particles approach each other in one " +
+            "step (Flex §9, Small Steps §4.2).")]
+        [Range(0f, MaxCollisionMargin)]
+        public float collisionMargin = 0.5f;
+
+        [Tooltip("Static friction coefficient μs for particle contacts and the ground (Flex Eq. 24).")]
+        [Range(0f, MaxFriction)]
+        public float staticFriction = 0.5f;
+
+        [Tooltip("Kinetic friction coefficient μk for particle contacts and the ground (Flex Eq. 24).")]
+        [Range(0f, MaxFriction)]
+        public float dynamicFriction = 0.4f;
+
+        [Tooltip("Stack mass scaling k in 1/m (Flex Eq. 21). During contact handling a particle lower by dh acts " +
+            "heavier by e^(k dh), which makes piles and stacks stiffer at the same substep count. 0 disables it.")]
+        [Range(0f, MaxStackMassScale)]
+        public float stackMassScale = 0f;
 
         /// <summary>Length of one substep in seconds.</summary>
         public float SubstepDeltaTime => timeStep / substeps;
+
+        /// <summary>Distance below which two particles become contact candidates for a whole step.</summary>
+        public float ContactSearchRadius => particleRadius * (2f + collisionMargin);
 
         /// <summary>Clamps all values into their valid ranges. NaN or infinity falls back to the default.</summary>
         public void Validate()
@@ -85,8 +116,12 @@ namespace UnifiedSolver
             if (!IsFinite(gravity))
                 gravity = DefaultGravity;
             maxDepenetrationSpeed = float.IsNaN(maxDepenetrationSpeed)
-                ? 10f
+                ? DefaultMaxDepenetrationSpeed
                 : Mathf.Clamp(maxDepenetrationSpeed, 0f, MaxDepenetrationSpeedLimit);
+            collisionMargin = float.IsNaN(collisionMargin) ? 0.5f : Mathf.Clamp(collisionMargin, 0f, MaxCollisionMargin);
+            staticFriction = float.IsNaN(staticFriction) ? 0.5f : Mathf.Clamp(staticFriction, 0f, MaxFriction);
+            dynamicFriction = float.IsNaN(dynamicFriction) ? 0.4f : Mathf.Clamp(dynamicFriction, 0f, MaxFriction);
+            stackMassScale = float.IsNaN(stackMassScale) ? 0f : Mathf.Clamp(stackMassScale, 0f, MaxStackMassScale);
         }
 
         static bool IsFinite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);

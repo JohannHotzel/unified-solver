@@ -12,6 +12,7 @@
 RWStructuredBuffer<float4> _Positions;      // xyz position in solver space, w inverse mass
 RWStructuredBuffer<float4> _PrevPositions;  // positions at the start of the substep (x_n)
 RWStructuredBuffer<float4> _Predicted;      // predicted positions x~ of the substep, see UpdateVelocities
+RWStructuredBuffer<float4> _StepStart;      // positions at the start of the step (friction anchors)
 RWStructuredBuffer<float4> _Velocities;     // xyz velocity, w unused
 RWStructuredBuffer<int> _Phases;
 RWStructuredBuffer<int> _Deltas;            // DELTA_STRIDE ints per particle
@@ -29,6 +30,9 @@ float _Relaxation;
 float _ParticleRadius;
 float4 _GroundPlane;            // xyz unit normal, w offset: signed distance = dot(n, x) + w
 float _MaxDepenetrationSpeed;
+float _StaticFriction;
+float _DynamicFriction;
+uint _FirstSubstep;
 
 void ClearDeltas(uint slot)
 {
@@ -69,6 +73,8 @@ void Predict(uint3 id : SV_DispatchThreadID)
     float3 v = _Velocities[slot].xyz;
 
     _PrevPositions[slot] = x;
+    if (_FirstSubstep != 0)
+        _StepStart[slot] = x;
     if (x.w > 0.0)
         v += _Gravity * _SubstepDt;
     x.xyz += v * _SubstepDt;
@@ -101,7 +107,8 @@ void ApplyDeltas(uint3 id : SV_DispatchThreadID)
 
 // Ground plane contact C(x) = n.x + d - r >= 0, solved per particle with zero compliance. Overlap that already
 // existed at the start of the substep may only be removed at _MaxDepenetrationSpeed (Small Steps Eq. 10), which
-// avoids explosive separation when the substep is small.
+// avoids explosive separation when the substep is small. Friction follows Flex Eq. 23-24 with an immovable partner;
+// with the penetration depth g dt^2 of a resting particle this is exact Coulomb friction (deceleration mu_k g).
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void CollideGround(uint3 id : SV_DispatchThreadID)
 {
@@ -121,11 +128,25 @@ void CollideGround(uint3 id : SV_DispatchThreadID)
     float initialOverlap = max(-(dot(n, _PrevPositions[slot].xyz) + _GroundPlane.w - _ParticleRadius), 0.0);
     float allowedOverlap = max(initialOverlap - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
     float c = separation + allowedOverlap;
-    if (c < 0.0)
+    if (c >= 0.0)
+        return;
+
+    x.xyz -= c * n;
+
+    // The ground is solved per particle after the particle contacts, so its friction already sees their sideways
+    // push within the same substep and can be anchored at the start of the substep (compare FrictionAnchor).
+    float3 motion = x.xyz - _PrevPositions[slot].xyz;
+    float3 tangential = motion - dot(motion, n) * n;
+    float tangentialLength = length(tangential);
+    float depth = -c;
+    if (tangentialLength > 0.0)
     {
-        x.xyz -= c * n;
-        _Positions[slot] = x;
+        x.xyz -= tangentialLength < _StaticFriction * depth
+            ? tangential
+            : tangential * min(_DynamicFriction * depth / tangentialLength, 1.0);
     }
+
+    _Positions[slot] = x;
 }
 
 // Velocity update, Small Steps Alg. 1 line 11: v <- (x - x_n) / dt.

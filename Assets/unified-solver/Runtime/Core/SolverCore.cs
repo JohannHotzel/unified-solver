@@ -24,17 +24,22 @@ namespace UnifiedSolver
 
         readonly ComputeShader particleKernels;
         readonly ComputeShader distanceKernels;
+        readonly ComputeShader contactKernels;
         readonly int writeKernel;
         readonly int predictKernel;
         readonly int applyDeltasKernel;
         readonly int collideGroundKernel;
         readonly int updateVelocitiesKernel;
         readonly int solveDistanceKernel;
+        readonly int solveContactsKernel;
+
+        readonly NeighborGrid grid;
 
         readonly GraphicsBuffer positions;      // float4: position, inverse mass
         readonly GraphicsBuffer prevPositions;  // float4: position at the start of the substep
         readonly GraphicsBuffer predicted;      // float4: predicted position, for the precise velocity update
                                                 // (see UpdateVelocities in Particles.compute)
+        readonly GraphicsBuffer stepStart;      // float4: position at the start of the step (friction anchors)
         readonly GraphicsBuffer velocities;     // float4: velocity, unused
         readonly GraphicsBuffer phases;         // int
         readonly GraphicsBuffer deltas;         // int4 per particle: fixed-point delta, contribution count
@@ -65,6 +70,8 @@ namespace UnifiedSolver
             collideGroundKernel = particleKernels.FindKernel("CollideGround");
             updateVelocitiesKernel = particleKernels.FindKernel("UpdateVelocities");
             solveDistanceKernel = distanceKernels.FindKernel("SolveDistanceConstraints");
+            contactKernels = SolverShaders.LoadCompute(SolverShaders.ContactsPath);
+            solveContactsKernel = contactKernels.FindKernel("SolveContacts");
 
             int capacity = settings.maxParticles;
             allocator = new ParticleAllocator(capacity);
@@ -74,16 +81,19 @@ namespace UnifiedSolver
             positions = CreateBuffer(capacity, 16, "Positions");
             prevPositions = CreateBuffer(capacity, 16, "PrevPositions");
             predicted = CreateBuffer(capacity, 16, "PredictedPositions");
+            stepStart = CreateBuffer(capacity, 16, "StepStartPositions");
             velocities = CreateBuffer(capacity, 16, "Velocities");
             phases = CreateBuffer(capacity, sizeof(int), "Phases");
             deltas = CreateBuffer(capacity * 4, sizeof(int), "Deltas");
             activeSlots = CreateBuffer(capacity, sizeof(uint), "ActiveSlots");
+            grid = new NeighborGrid(capacity);
 
             // GPU memory starts undefined. Clear what kernels may read before a particle is written.
             var zeros4 = new Vector4[capacity];
             positions.SetData(zeros4);
             prevPositions.SetData(zeros4);
             predicted.SetData(zeros4);
+            stepStart.SetData(zeros4);
             velocities.SetData(zeros4);
             phases.SetData(new int[capacity]);
             deltas.SetData(new int[capacity * 4]);
@@ -303,6 +313,7 @@ namespace UnifiedSolver
             positions.Release();
             prevPositions.Release();
             predicted.Release();
+            stepStart.Release();
             velocities.Release();
             phases.Release();
             deltas.Release();
@@ -310,6 +321,7 @@ namespace UnifiedSolver
             writeSlots?.Release();
             writeStates?.Release();
             distanceConstraints.Dispose();
+            grid.Dispose();
         }
 
         void Execute(int steps)
@@ -365,6 +377,7 @@ namespace UnifiedSolver
             BindParticleBuffers(cmd, applyDeltasKernel);
             BindParticleBuffers(cmd, collideGroundKernel);
             BindParticleBuffers(cmd, updateVelocitiesKernel);
+            BindContactBuffers(cmd);
 
             if (distanceConstraints.ConstraintBuffer != null)
             {
@@ -378,11 +391,24 @@ namespace UnifiedSolver
             }
         }
 
+        void BindContactBuffers(CommandBuffer cmd)
+        {
+            cmd.SetComputeBufferParam(contactKernels, solveContactsKernel, ShaderIds.Positions, positions);
+            cmd.SetComputeBufferParam(contactKernels, solveContactsKernel, ShaderIds.PrevPositions, prevPositions);
+            cmd.SetComputeBufferParam(contactKernels, solveContactsKernel, ShaderIds.StepStart, stepStart);
+            cmd.SetComputeBufferParam(contactKernels, solveContactsKernel, ShaderIds.ActiveSlots, activeSlots);
+            cmd.SetComputeBufferParam(contactKernels, solveContactsKernel, ShaderIds.Neighbors, grid.Neighbors);
+            cmd.SetComputeBufferParam(contactKernels, solveContactsKernel, ShaderIds.NeighborCounts,
+                grid.NeighborCounts);
+            cmd.SetComputeBufferParam(contactKernels, solveContactsKernel, ShaderIds.Deltas, deltas);
+        }
+
         void BindParticleBuffers(CommandBuffer cmd, int kernel)
         {
             cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.Positions, positions);
             cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.PrevPositions, prevPositions);
             cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.Predicted, predicted);
+            cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.StepStart, stepStart);
             cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.Velocities, velocities);
             cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.Phases, phases);
             cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.Deltas, deltas);
@@ -396,8 +422,11 @@ namespace UnifiedSolver
         {
             cmd.BeginSample(SolverProfiling.Step);
 
-            // Phase 2 adds the neighbour grid and particle contacts here.
+            // Neighbour lists are built once per step from the positions at its start. The search radius adds a
+            // margin to the contact distance 2r, so pairs that approach each other during the step are already
+            // listed (Flex §9, Small Steps §4.2). Contacts themselves are evaluated in every substep.
             cmd.BeginSample(SolverProfiling.CollisionDetection);
+            grid.RecordBuild(cmd, positions, phases, activeSlots, activeCount, settings.ContactSearchRadius);
             cmd.EndSample(SolverProfiling.CollisionDetection);
 
             if (activeCount > 0)
@@ -414,12 +443,25 @@ namespace UnifiedSolver
                 cmd.SetComputeVectorParam(particleKernels, ShaderIds.GroundPlane, new Vector4(0f, 1f, 0f, 0f));
                 cmd.SetComputeFloatParam(particleKernels, ShaderIds.MaxDepenetrationSpeed,
                     settings.maxDepenetrationSpeed);
+                cmd.SetComputeFloatParam(particleKernels, ShaderIds.StaticFriction, settings.staticFriction);
+                cmd.SetComputeFloatParam(particleKernels, ShaderIds.DynamicFriction, settings.dynamicFriction);
+                cmd.SetComputeIntParam(contactKernels, ShaderIds.ActiveCount, activeCount);
+                cmd.SetComputeFloatParam(contactKernels, ShaderIds.ParticleRadius, settings.particleRadius);
+                cmd.SetComputeFloatParam(contactKernels, ShaderIds.SubstepDt, h);
+                cmd.SetComputeFloatParam(contactKernels, ShaderIds.MaxDepenetrationSpeed,
+                    settings.maxDepenetrationSpeed);
+                cmd.SetComputeFloatParam(contactKernels, ShaderIds.StaticFriction, settings.staticFriction);
+                cmd.SetComputeFloatParam(contactKernels, ShaderIds.DynamicFriction, settings.dynamicFriction);
+                Vector3 up = settings.gravity.sqrMagnitude > 0f ? -settings.gravity.normalized : Vector3.zero;
+                cmd.SetComputeVectorParam(contactKernels, ShaderIds.StackUp, up);
+                cmd.SetComputeFloatParam(contactKernels, ShaderIds.StackMassScale, settings.stackMassScale);
                 cmd.SetComputeIntParam(distanceKernels, ShaderIds.ConstraintCount, constraintCount);
                 cmd.SetComputeFloatParam(distanceKernels, ShaderIds.SubstepDt, h);
 
                 cmd.BeginSample(SolverProfiling.Substeps);
                 for (int substep = 0; substep < settings.substeps; substep++)
                 {
+                    cmd.SetComputeIntParam(particleKernels, ShaderIds.FirstSubstep, substep == 0 ? 1 : 0);
                     cmd.DispatchCompute(particleKernels, predictKernel, particleGroups, 1, 1);
 
                     for (int iteration = 0; iteration < settings.iterations; iteration++)
@@ -432,6 +474,9 @@ namespace UnifiedSolver
                                 SolverShaders.GroupCount(constraintCount), 1, 1);
                             cmd.DispatchCompute(particleKernels, applyDeltasKernel, particleGroups, 1, 1);
                         }
+
+                        cmd.DispatchCompute(contactKernels, solveContactsKernel, particleGroups, 1, 1);
+                        cmd.DispatchCompute(particleKernels, applyDeltasKernel, particleGroups, 1, 1);
 
                         if (settings.groundPlane)
                             cmd.DispatchCompute(particleKernels, collideGroundKernel, particleGroups, 1, 1);

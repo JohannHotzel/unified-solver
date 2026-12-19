@@ -33,6 +33,10 @@ namespace UnifiedSolver.Tests
                 maxParticles = 0,
                 particleRadius = 100f,
                 maxDepenetrationSpeed = -1f,
+                collisionMargin = 5f,
+                staticFriction = -1f,
+                dynamicFriction = 5f,
+                stackMassScale = -1f,
             };
 
             settings.Validate();
@@ -40,6 +44,10 @@ namespace UnifiedSolver.Tests
             Assert.That(settings.maxParticles, Is.EqualTo(1));
             Assert.That(settings.particleRadius, Is.EqualTo(SolverSettings.MaxParticleRadius));
             Assert.That(settings.maxDepenetrationSpeed, Is.EqualTo(0f));
+            Assert.That(settings.collisionMargin, Is.EqualTo(SolverSettings.MaxCollisionMargin));
+            Assert.That(settings.staticFriction, Is.EqualTo(0f));
+            Assert.That(settings.dynamicFriction, Is.EqualTo(SolverSettings.MaxFriction));
+            Assert.That(settings.stackMassScale, Is.EqualTo(0f));
         }
 
         [Test]
@@ -52,6 +60,10 @@ namespace UnifiedSolver.Tests
                 particleRadius = float.NaN,
                 gravity = new UnityEngine.Vector3(0f, float.PositiveInfinity, 0f),
                 maxDepenetrationSpeed = float.NaN,
+                collisionMargin = float.NaN,
+                staticFriction = float.NaN,
+                dynamicFriction = float.NaN,
+                stackMassScale = float.NaN,
             };
 
             settings.Validate();
@@ -60,7 +72,11 @@ namespace UnifiedSolver.Tests
             Assert.That(settings.relaxation, Is.EqualTo(1f));
             Assert.That(settings.particleRadius, Is.EqualTo(0.05f));
             Assert.That(settings.gravity, Is.EqualTo(new UnityEngine.Vector3(0f, -9.81f, 0f)));
-            Assert.That(settings.maxDepenetrationSpeed, Is.EqualTo(10f));
+            Assert.That(settings.maxDepenetrationSpeed, Is.EqualTo(SolverSettings.DefaultMaxDepenetrationSpeed));
+            Assert.That(settings.collisionMargin, Is.EqualTo(0.5f));
+            Assert.That(settings.staticFriction, Is.EqualTo(0.5f));
+            Assert.That(settings.dynamicFriction, Is.EqualTo(0.4f));
+            Assert.That(settings.stackMassScale, Is.EqualTo(0f));
         }
 
         [Test]

@@ -11,6 +11,9 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/unified-solver/Samples/Scenes/01_Chains.unity
     guid: d48a60c468bff459d9c498427d4f43cf
+  - enabled: 1
+    path: Assets/unified-solver/Samples/Scenes/02_SandCastle.unity
+    guid: e6afa2e25f29948958f2acc0b33b97ba
   m_configObjects:
     com.unity.input.settings.actions: {fileID: -944628639613478452, guid: 052faaac586de48259a63d0c4782560b, type: 3}
   m_UseUCBPForAssetBundles: 0

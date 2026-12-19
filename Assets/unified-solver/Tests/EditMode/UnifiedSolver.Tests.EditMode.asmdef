@@ -3,6 +3,7 @@
     "rootNamespace": "UnifiedSolver.Tests",
     "references": [
         "UnifiedSolver.Runtime",
+        "UnifiedSolver.Samples",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

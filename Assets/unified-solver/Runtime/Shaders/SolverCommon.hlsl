@@ -42,4 +42,57 @@ float3 DecodeDelta(int3 delta)
     return float3(delta) * (1.0 / DELTA_SCALE);
 }
 
+// Phase bits, mirrors UnifiedSolver.ParticlePhase. Particles collide if they belong to different groups, or to the
+// same group and both have the self-collide flag (Flex §3).
+#define PHASE_GROUP_MASK 0x000fffff
+#define PHASE_SELF_COLLIDE (1 << 20)
+#define PHASE_FLUID (1 << 21)
+
+bool PhasesCollide(int a, int b)
+{
+    return (a & PHASE_GROUP_MASK) != (b & PHASE_GROUP_MASK) || (a & b & PHASE_SELF_COLLIDE) != 0;
+}
+
+// Friction anchor of a contact: the position its tangential displacement is measured from.
+//
+// A contact that already touched at the start of the step (resting contact) is anchored there, like the frictional
+// attachment of Small Steps Eq. 11, whose anchor points are fixed when contacts are generated once per step. With
+// one Jacobi iteration per substep, the normal corrections of a stack push particles sideways a little in every
+// substep, and friction can only respond in the next one. Measured per substep, that drift is turned into velocity
+// and forgotten, so stacks creep and piles slowly collapse; measured from the step start, static friction undoes it.
+//
+// A contact that only forms during the step is anchored at the start of the substep instead. Measured from the step
+// start it would also undo the motion before the contact, which would push a particle landing at a shallow angle
+// backwards.
+//
+// separationAtStepStart is the gap at the start of the step. A resting contact can open by a few g h^2 between
+// substeps (about 1e-3 r at 8 substeps and r = 5 cm), hence the tolerance of 0.05 r.
+float3 FrictionAnchor(float3 stepStart, float3 substepStart, float separationAtStepStart, float particleRadius)
+{
+    return separationAtStepStart <= 0.05 * particleRadius ? stepStart : substepStart;
+}
+
+// Neighbour grid: the domain is unbounded. Integer cell coordinates are hashed into a table of fixed size, so memory
+// depends on the particle capacity and not on the extent of the simulation. Different cells may share a bucket;
+// that only adds candidates, which BuildNeighbors rejects by comparing cell coordinates.
+#define MAX_NEIGHBORS 64
+
+int3 CellCoord(float3 position, float invCellSize)
+{
+    // Clamp so the conversion to int cannot overflow for absurd coordinates.
+    return int3(floor(clamp(position * invCellSize, -1073741824.0, 1073741824.0)));
+}
+
+uint HashCell(int3 cell, uint tableMask)
+{
+    // Spatial hash of Teschner et al. 2003, followed by the murmur3 finaliser so the low bits are well mixed.
+    uint h = ((uint)cell.x * 73856093u) ^ ((uint)cell.y * 19349663u) ^ ((uint)cell.z * 83492791u);
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return h & tableMask;
+}
+
 #endif

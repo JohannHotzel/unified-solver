@@ -1,0 +1,108 @@
+// Neighbour search with a sorted hash grid (Flex §9), run once per step on the positions at the start of the step.
+// Counting sort: ClearCells -> HashParticles (bucket and rank per particle, counts per bucket) -> exclusive scan of
+// the counts (GpuScan) -> ScatterSorted. BuildNeighbors then stores, per particle, every particle within
+// _SearchRadius that it may collide with. All substeps of the step reuse these lists (Small Steps §4.2).
+
+#pragma kernel ClearCells
+#pragma kernel HashParticles
+#pragma kernel ScatterSorted
+#pragma kernel BuildNeighbors
+
+#include "../../SolverCommon.hlsl"
+
+StructuredBuffer<float4> _Positions;      // xyz position, w inverse mass
+StructuredBuffer<int> _Phases;
+StructuredBuffer<uint> _ActiveSlots;
+uint _ActiveCount;
+
+// _CellStarts has _TableSize + 1 entries. HashParticles counts into it, the scan turns the counts into start
+// offsets, so bucket h holds the sorted range [_CellStarts[h], _CellStarts[h + 1]).
+RWStructuredBuffer<uint> _CellStarts;
+RWStructuredBuffer<uint> _ParticleCells;  // per active index: bucket
+RWStructuredBuffer<uint> _ParticleRanks;  // per active index: position inside the bucket
+RWStructuredBuffer<uint> _SortedSlots;    // slots ordered by bucket
+RWStructuredBuffer<uint> _Neighbors;      // MAX_NEIGHBORS slots per particle slot
+RWStructuredBuffer<uint> _NeighborCounts; // per particle slot
+
+uint _TableSize;
+float _InvCellSize;
+float _SearchRadius;
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void ClearCells(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x <= _TableSize)
+        _CellStarts[id.x] = 0;
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void HashParticles(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    uint bucket = HashCell(CellCoord(_Positions[slot].xyz, _InvCellSize), _TableSize - 1);
+    uint rank;
+    InterlockedAdd(_CellStarts[bucket], 1, rank);
+    _ParticleCells[id.x] = bucket;
+    _ParticleRanks[id.x] = rank;
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void ScatterSorted(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    _SortedSlots[_CellStarts[_ParticleCells[id.x]] + _ParticleRanks[id.x]] = _ActiveSlots[id.x];
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void BuildNeighbors(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float4 xi = _Positions[slot];
+    int phase = _Phases[slot];
+    int3 cell = CellCoord(xi.xyz, _InvCellSize);
+    float radiusSq = _SearchRadius * _SearchRadius;
+    uint count = 0;
+
+    // Two of the 27 cells can hash to the same bucket, and a bucket also holds particles of unrelated cells. A
+    // candidate is accepted only from the cell it actually lies in, so every pair is listed exactly once.
+    for (int dz = -1; dz <= 1; dz++)
+    for (int dy = -1; dy <= 1; dy++)
+    for (int dx = -1; dx <= 1; dx++)
+    {
+        int3 neighborCell = cell + int3(dx, dy, dz);
+        uint bucket = HashCell(neighborCell, _TableSize - 1);
+        uint end = _CellStarts[bucket + 1];
+        for (uint k = _CellStarts[bucket]; k < end; k++)
+        {
+            uint other = _SortedSlots[k];
+            if (other == slot)
+                continue;
+
+            float4 xj = _Positions[other];
+            if (any(CellCoord(xj.xyz, _InvCellSize) != neighborCell))
+                continue;
+            float3 d = xi.xyz - xj.xyz;
+            if (dot(d, d) >= radiusSq)
+                continue;
+            if (xi.w <= 0.0 && xj.w <= 0.0)
+                continue;
+            if (!PhasesCollide(phase, _Phases[other]))
+                continue;
+
+            if (count < MAX_NEIGHBORS)
+                _Neighbors[slot * MAX_NEIGHBORS + count] = other;
+            count++;
+        }
+    }
+
+    // May exceed MAX_NEIGHBORS; readers clamp. The true count shows whether the list overflowed.
+    _NeighborCounts[slot] = count;
+}

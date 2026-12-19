@@ -1,0 +1,103 @@
+// Particle-particle contacts with friction, solved per particle (gather, Flex Alg. 2): every particle walks its
+// neighbour list, sums its own share of each contact correction and writes it once, without atomics. Both partners
+// of a pair evaluate the same contact and apply opposite shares, so momentum is conserved. ApplyDeltas then
+// averages by the number of active contacts (Flex Eq. 12-13).
+
+#pragma kernel SolveContacts
+
+#include "../../SolverCommon.hlsl"
+
+StructuredBuffer<float4> _Positions;      // xyz position, w inverse mass
+StructuredBuffer<float4> _PrevPositions;  // positions at the start of the substep (x_n)
+StructuredBuffer<float4> _StepStart;      // positions at the start of the step (friction anchors)
+StructuredBuffer<uint> _ActiveSlots;
+uint _ActiveCount;
+StructuredBuffer<uint> _Neighbors;
+StructuredBuffer<uint> _NeighborCounts;
+RWStructuredBuffer<int> _Deltas;
+
+float _ParticleRadius;
+float _SubstepDt;
+float _MaxDepenetrationSpeed;
+float _StaticFriction;
+float _DynamicFriction;
+float3 _StackUp;           // unit vector against gravity, zero without gravity
+float _StackMassScale;     // k of Flex Eq. 21, in 1/m
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void SolveContacts(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float4 xi = _Positions[slot];
+    if (xi.w <= 0.0)
+        return;
+
+    float3 xni = _PrevPositions[slot].xyz;
+    float contactDistance = 2.0 * _ParticleRadius;
+    uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
+
+    float3 delta = 0.0;
+    int contacts = 0;
+    for (uint k = 0; k < neighborCount; k++)
+    {
+        uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
+        float4 xj = _Positions[other];
+        float3 d = xi.xyz - xj.xyz;
+        float dist = length(d);
+        if (dist >= contactDistance || dist < 1e-9)
+            continue;
+
+        // Non-penetration C = |x_ij| - 2r >= 0 (Flex Eq. 22). Overlap that existed at the start of the substep may
+        // only be removed at _MaxDepenetrationSpeed (Small Steps Eq. 10).
+        float3 xnj = _PrevPositions[other].xyz;
+        float initialOverlap = max(contactDistance - length(xni - xnj), 0.0);
+        float allowedOverlap = max(initialOverlap - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
+        float c = dist - contactDistance + allowedOverlap;
+        if (c >= 0.0)
+            continue;
+
+        float3 n = d / dist;
+        // Stack mass scaling (Flex §5.2, Eq. 21): during contact handling the lower particle acts heavier by
+        // e^(k dh), so support propagates up a stack within fewer substeps. Only the height difference of the pair
+        // matters, which keeps the factor bounded wherever the pile is.
+        float heightDifference = dot(xj.xyz - xi.xyz, _StackUp);
+        float share = xi.w / (xi.w + xj.w * exp(_StackMassScale * heightDifference));
+        float3 correction = -share * c * n;
+
+        // Friction (Flex Eq. 23-25): relative tangential displacement since the friction anchors (see
+        // FrictionAnchor). Below the static threshold it is removed completely; above it, it is reduced by at most
+        // mu_k times the penetration depth, which acts as the normal impulse (Coulomb friction at the position
+        // level).
+        float3 si = _StepStart[slot].xyz;
+        float3 sj = _StepStart[other].xyz;
+        float stepStartSeparation = length(si - sj) - contactDistance;
+        float3 relative = (xi.xyz - FrictionAnchor(si, xni, stepStartSeparation, _ParticleRadius))
+            - (xj.xyz - FrictionAnchor(sj, xnj, stepStartSeparation, _ParticleRadius));
+        float3 tangential = relative - dot(relative, n) * n;
+        float tangentialLength = length(tangential);
+        float depth = -c;
+        if (tangentialLength > 0.0)
+        {
+            float3 friction = tangentialLength < _StaticFriction * depth
+                ? tangential
+                : tangential * min(_DynamicFriction * depth / tangentialLength, 1.0);
+            correction -= share * friction;
+        }
+
+        delta += correction;
+        contacts++;
+    }
+
+    if (contacts > 0)
+    {
+        int3 encoded = EncodeDelta(delta);
+        uint base = slot * DELTA_STRIDE;
+        _Deltas[base + 0] = encoded.x;
+        _Deltas[base + 1] = encoded.y;
+        _Deltas[base + 2] = encoded.z;
+        _Deltas[base + 3] = contacts;
+    }
+}

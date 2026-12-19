@@ -12,6 +12,9 @@ namespace UnifiedSolver
         public const string ParticlesPath = "UnifiedSolver/Particles";
         public const string DistanceConstraintsPath = "UnifiedSolver/DistanceConstraints";
         public const string ParticleSpheresPath = "UnifiedSolver/ParticleSpheres";
+        public const string ScanPath = "UnifiedSolver/Scan";
+        public const string NeighborsPath = "UnifiedSolver/Neighbors";
+        public const string ContactsPath = "UnifiedSolver/Contacts";
 
         public const int ThreadGroupSize = 64;
 
@@ -32,6 +35,8 @@ namespace UnifiedSolver
         public static readonly int Positions = Shader.PropertyToID("_Positions");
         public static readonly int PrevPositions = Shader.PropertyToID("_PrevPositions");
         public static readonly int Predicted = Shader.PropertyToID("_Predicted");
+        public static readonly int StepStart = Shader.PropertyToID("_StepStart");
+        public static readonly int FirstSubstep = Shader.PropertyToID("_FirstSubstep");
         public static readonly int Velocities = Shader.PropertyToID("_Velocities");
         public static readonly int Phases = Shader.PropertyToID("_Phases");
         public static readonly int Deltas = Shader.PropertyToID("_Deltas");
@@ -46,6 +51,12 @@ namespace UnifiedSolver
         public static readonly int ParticleRadius = Shader.PropertyToID("_ParticleRadius");
         public static readonly int GroundPlane = Shader.PropertyToID("_GroundPlane");
         public static readonly int MaxDepenetrationSpeed = Shader.PropertyToID("_MaxDepenetrationSpeed");
+        public static readonly int StaticFriction = Shader.PropertyToID("_StaticFriction");
+        public static readonly int DynamicFriction = Shader.PropertyToID("_DynamicFriction");
+        public static readonly int StackUp = Shader.PropertyToID("_StackUp");
+        public static readonly int StackMassScale = Shader.PropertyToID("_StackMassScale");
+        public static readonly int Neighbors = Shader.PropertyToID("_Neighbors");
+        public static readonly int NeighborCounts = Shader.PropertyToID("_NeighborCounts");
         public static readonly int DistanceConstraints = Shader.PropertyToID("_DistanceConstraints");
         public static readonly int DistanceLambdas = Shader.PropertyToID("_DistanceLambdas");
         public static readonly int ConstraintCount = Shader.PropertyToID("_ConstraintCount");
