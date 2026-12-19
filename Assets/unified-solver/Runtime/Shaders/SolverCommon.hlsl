@@ -12,7 +12,7 @@ struct ParticleState
     int phase;
 };
 
-// Mirrors UnifiedSolver.DistanceConstraint (20 bytes). particleA < 0 marks a removed constraint.
+// Mirrors UnifiedSolver.DistanceConstraint (32 bytes). particleA < 0 marks a removed constraint.
 struct DistanceConstraint
 {
     int particleA;
@@ -20,7 +20,14 @@ struct DistanceConstraint
     float restLength;
     float compliance;
     float damping;
+    float breakForce;   // N, 0: unbreakable
+    int flags;          // DISTANCE_* below
+    int breakGroup;     // 0 or 1 + a particle slot: constraints of a group break one at a time
+    int generation;     // changes when the id is reused, see DistanceConstraintSet
 };
+
+#define DISTANCE_TETHER 1
+#define DISTANCE_STRUT 2
 
 // Constraints that scatter position deltas accumulate them with integer atomics in fixed point (Flex Alg. 2/3;
 // Metal has no float atomics). Integer addition is order independent, so the result is deterministic.
@@ -47,6 +54,7 @@ float3 DecodeDelta(int3 delta)
 #define PHASE_GROUP_MASK 0x000fffff
 #define PHASE_SELF_COLLIDE (1 << 20)
 #define PHASE_FLUID (1 << 21)
+#define PHASE_HIDDEN (1 << 22)
 
 bool PhasesCollide(int a, int b)
 {

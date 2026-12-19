@@ -17,6 +17,9 @@ namespace UnifiedSolver
         public const string ContactsPath = "UnifiedSolver/Contacts";
         public const string CollidersPath = "UnifiedSolver/Colliders";
         public const string SdfBakePath = "UnifiedSolver/SdfBake";
+        public const string TriangleMeshesPath = "UnifiedSolver/TriangleMeshes";
+        public const string SolverMeshesPath = "UnifiedSolver/SolverMeshes";
+        public const string SolverMeshShaderPath = "UnifiedSolver/SolverMesh";
 
         public const int ThreadGroupSize = 64;
 
@@ -49,6 +52,7 @@ namespace UnifiedSolver
         public static readonly int WriteCount = Shader.PropertyToID("_WriteCount");
         public static readonly int SubstepDt = Shader.PropertyToID("_SubstepDt");
         public static readonly int Gravity = Shader.PropertyToID("_Gravity");
+        public static readonly int VelocityDecay = Shader.PropertyToID("_VelocityDecay");
         public static readonly int Relaxation = Shader.PropertyToID("_Relaxation");
         public static readonly int ParticleRadius = Shader.PropertyToID("_ParticleRadius");
         public static readonly int GroundPlane = Shader.PropertyToID("_GroundPlane");
@@ -67,11 +71,51 @@ namespace UnifiedSolver
         public static readonly int NeighborCounts = Shader.PropertyToID("_NeighborCounts");
         public static readonly int DistanceConstraints = Shader.PropertyToID("_DistanceConstraints");
         public static readonly int DistanceLambdas = Shader.PropertyToID("_DistanceLambdas");
-        public static readonly int ConstraintCount = Shader.PropertyToID("_ConstraintCount");
+        public static readonly int DistanceBroken = Shader.PropertyToID("_DistanceBroken");
+        public static readonly int BrokenList = Shader.PropertyToID("_BrokenList");
+        public static readonly int BrokenListCapacity = Shader.PropertyToID("_BrokenListCapacity");
+        public static readonly int RestPositions = Shader.PropertyToID("_RestPositions");
+        public static readonly int ExternalDeltaV = Shader.PropertyToID("_ExternalDeltaV");
+        public static readonly int UseExternalDeltaV = Shader.PropertyToID("_UseExternalDeltaV");
+        public static readonly int Normals = Shader.PropertyToID("_Normals");
+        public static readonly int Triangles = Shader.PropertyToID("_Triangles");
+        public static readonly int Meshes = Shader.PropertyToID("_Meshes");
+        public static readonly int ParticleTriangles = Shader.PropertyToID("_ParticleTriangles");
+        public static readonly int TriangleRefs = Shader.PropertyToID("_TriangleRefs");
+        public static readonly int MeshParticles = Shader.PropertyToID("_MeshParticles");
+        public static readonly int VolumeGradients = Shader.PropertyToID("_VolumeGradients");
+        public static readonly int VolumeStates = Shader.PropertyToID("_VolumeStates");
+        public static readonly int MeshIndex = Shader.PropertyToID("_MeshIndex");
+        public static readonly int Wind = Shader.PropertyToID("_Wind");
+        public static readonly int ConstraintOrder = Shader.PropertyToID("_ConstraintOrder");
+        public static readonly int Displacements = Shader.PropertyToID("_Displacements");
+        public static readonly int RangeStart = Shader.PropertyToID("_RangeStart");
+        public static readonly int RangeCount = Shader.PropertyToID("_RangeCount");
         public static readonly int FirstIteration = Shader.PropertyToID("_FirstIteration");
+        public static readonly int LastIteration = Shader.PropertyToID("_LastIteration");
+        public static readonly int ForceSmoothing = Shader.PropertyToID("_ForceSmoothing");
+        public static readonly int BreakGroups = Shader.PropertyToID("_BreakGroups");
+        public static readonly int SubstepCounter = Shader.PropertyToID("_SubstepCounter");
+        public static readonly int BreakCooldown = Shader.PropertyToID("_BreakCooldown");
         public static readonly int SolverToWorld = Shader.PropertyToID("_SolverToWorld");
         public static readonly int BaseColor = Shader.PropertyToID("_BaseColor");
         public static readonly int KinematicColor = Shader.PropertyToID("_KinematicColor");
         public static readonly int ColorByGroup = Shader.PropertyToID("_ColorByGroup");
+        public static readonly int WorldToSolver = Shader.PropertyToID("_WorldToSolver");
+        public static readonly int BaseMap = Shader.PropertyToID("_BaseMap");
+        public static readonly int Specular = Shader.PropertyToID("_Specular");
+        public static readonly int Cull = Shader.PropertyToID("_Cull");
+        public static readonly int MeshVertices = Shader.PropertyToID("_MeshVertices");
+        public static readonly int MeshUVs = Shader.PropertyToID("_MeshUVs");
+        public static readonly int VertexSlots = Shader.PropertyToID("_VertexSlots");
+        public static readonly int VertexCount = Shader.PropertyToID("_VertexCount");
+        public static readonly int RopeNeighbors = Shader.PropertyToID("_RopeNeighbors");
+        public static readonly int RopeParticles = Shader.PropertyToID("_RopeParticles");
+        public static readonly int RopeSides = Shader.PropertyToID("_RopeSides");
+        public static readonly int RopeSubdivisions = Shader.PropertyToID("_RopeSubdivisions");
+        public static readonly int RopeRadius = Shader.PropertyToID("_RopeRadius");
+        public static readonly int SphereOffsets = Shader.PropertyToID("_SphereOffsets");
+        public static readonly int SphereVertexCount = Shader.PropertyToID("_SphereVertexCount");
+        public static readonly int WeightRadius = Shader.PropertyToID("_WeightRadius");
     }
 }

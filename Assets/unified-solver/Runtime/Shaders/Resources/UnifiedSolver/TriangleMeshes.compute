@@ -1,0 +1,207 @@
+// Kernels over triangle meshes (cloth, balloons). Every particle gathers the triangles that touch it through the
+// compressed rows in _ParticleTriangles, so nothing needs atomics.
+//   Aerodynamics      velocity change from drag and lift per triangle (Flex Sec. 8, Keckeisen et al. 2004)
+//   Normals           area-weighted vertex normals for rendering
+//   VolumeGradients   gradient of the enclosed volume per particle (PBD Eq. 15)
+//   VolumeSolve       one thread group sums volume and gradient norms and computes the multiplier (XPBD Eq. 18)
+//   VolumeApply       moves the particles along the gradient
+
+#pragma kernel Aerodynamics
+#pragma kernel Normals
+#pragma kernel VolumeGradients
+#pragma kernel VolumeSolve
+#pragma kernel VolumeApply
+
+#include "../../SolverCommon.hlsl"
+
+struct TriangleMesh
+{
+    float4 properties;  // drag, lift, target volume, volume compliance
+    int triangleStart;
+    int triangleCount;
+    int particleStart;
+    int particleCount;
+};
+
+RWStructuredBuffer<float4> _Positions;     // xyz position, w inverse mass
+StructuredBuffer<float4> _Velocities;
+RWStructuredBuffer<float4> _ExternalDeltaV;
+RWStructuredBuffer<float4> _Normals;
+StructuredBuffer<uint> _ActiveSlots;
+uint _ActiveCount;
+
+StructuredBuffer<int4> _Triangles;         // particle slots, mesh index
+StructuredBuffer<TriangleMesh> _Meshes;
+StructuredBuffer<uint2> _ParticleTriangles;  // per slot: start, count in _TriangleRefs
+StructuredBuffer<uint> _TriangleRefs;
+StructuredBuffer<uint> _MeshParticles;
+RWStructuredBuffer<float4> _VolumeGradients;
+RWStructuredBuffer<float4> _VolumeStates;  // per mesh: lambda, dLambda, volume, sum of w |grad|^2
+
+float3 _Wind;
+float _SubstepDt;
+uint _MeshIndex;
+int _FirstIteration;
+
+// Force on a whole triangle from the air moving at _Wind. The relative velocity is the mean of the corners.
+// Drag acts against the relative velocity on the projected area; lift acts perpendicular to it, in the plane of
+// the velocity and the normal, with magnitude ~ sin(phi) cos(phi) for the angle phi between flow and normal.
+float3 TriangleAeroForce(int4 tri, float drag, float lift)
+{
+    float3 x0 = _Positions[tri.x].xyz;
+    float3 x1 = _Positions[tri.y].xyz;
+    float3 x2 = _Positions[tri.z].xyz;
+    float3 relative = (_Velocities[tri.x].xyz + _Velocities[tri.y].xyz + _Velocities[tri.z].xyz) / 3.0 - _Wind;
+
+    float3 areaNormal = cross(x1 - x0, x2 - x0);
+    float doubleArea = length(areaNormal);
+    float speed = length(relative);
+    float3 force = 0.0;
+    if (doubleArea > 1e-12 && speed > 1e-6)
+    {
+        float3 n = areaNormal / doubleArea;
+        float area = 0.5 * doubleArea;
+        float3 direction = relative / speed;
+        float normalSpeed = dot(relative, n);
+        float3 normalAcross = n - dot(n, direction) * direction;
+        force = -drag * area * abs(normalSpeed) * relative - lift * area * normalSpeed * speed * normalAcross;
+    }
+    return force;
+}
+
+// Runs before Predict in every substep; Predict adds _ExternalDeltaV to the velocity.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void Aerodynamics(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    uint2 row = _ParticleTriangles[slot];
+    float3 force = 0.0;
+    for (uint k = 0; k < row.y; k++)
+    {
+        int4 tri = _Triangles[_TriangleRefs[row.x + k]];
+        float4 properties = _Meshes[tri.w].properties;
+        force += TriangleAeroForce(tri, properties.x, properties.y) / 3.0;
+    }
+    _ExternalDeltaV[slot] = float4(force * (_Positions[slot].w * _SubstepDt), 0.0);
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void Normals(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    uint2 row = _ParticleTriangles[slot];
+    if (row.y == 0)
+        return;
+
+    float3 sum = 0.0;
+    for (uint k = 0; k < row.y; k++)
+    {
+        int4 tri = _Triangles[_TriangleRefs[row.x + k]];
+        float3 x0 = _Positions[tri.x].xyz;
+        sum += cross(_Positions[tri.y].xyz - x0, _Positions[tri.z].xyz - x0);
+    }
+    float len = length(sum);
+    _Normals[slot] = float4(len > 1e-20 ? sum / len : float3(0.0, 1.0, 0.0), 0.0);
+}
+
+// The volume is evaluated relative to the mesh's first particle (exact for a closed mesh, better conditioned).
+float3 VolumeOrigin(TriangleMesh mesh)
+{
+    return _Positions[_MeshParticles[mesh.particleStart]].xyz;
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void VolumeGradients(uint3 id : SV_DispatchThreadID)
+{
+    TriangleMesh mesh = _Meshes[_MeshIndex];
+    if (id.x >= (uint)mesh.particleCount)
+        return;
+
+    uint slot = _MeshParticles[mesh.particleStart + id.x];
+    float3 origin = VolumeOrigin(mesh);
+    uint2 row = _ParticleTriangles[slot];
+    float3 gradient = 0.0;
+    for (uint k = 0; k < row.y; k++)
+    {
+        int4 tri = _Triangles[_TriangleRefs[row.x + k]];
+        if ((uint)tri.w != _MeshIndex)
+            continue;
+        float3 x0 = _Positions[tri.x].xyz - origin;
+        float3 x1 = _Positions[tri.y].xyz - origin;
+        float3 x2 = _Positions[tri.z].xyz - origin;
+        // dV/dx0 = x1 x x2 / 6 and cyclic (PBD Eq. 15).
+        gradient += (uint)tri.x == slot ? cross(x1, x2) : (uint)tri.y == slot ? cross(x2, x0) : cross(x0, x1);
+    }
+    gradient /= 6.0;
+    float w = _Positions[slot].w;
+    _VolumeGradients[mesh.particleStart + id.x] = float4(gradient, w * dot(gradient, gradient));
+}
+
+#define VOLUME_GROUP_SIZE 256
+groupshared float sharedVolume[VOLUME_GROUP_SIZE];
+groupshared float sharedNorm[VOLUME_GROUP_SIZE];
+
+// Dispatched with a single group: the first global reduction of the solver. Each thread sums a strided share of
+// the triangles and gradients, then a tree reduction in shared memory combines them.
+[numthreads(VOLUME_GROUP_SIZE, 1, 1)]
+void VolumeSolve(uint3 id : SV_GroupThreadID)
+{
+    TriangleMesh mesh = _Meshes[_MeshIndex];
+    float3 origin = VolumeOrigin(mesh);
+    uint t = id.x;
+
+    float volume = 0.0;
+    for (uint i = t; i < (uint)mesh.triangleCount; i += VOLUME_GROUP_SIZE)
+    {
+        int4 tri = _Triangles[mesh.triangleStart + i];
+        float3 x0 = _Positions[tri.x].xyz - origin;
+        volume += dot(x0, cross(_Positions[tri.y].xyz - origin, _Positions[tri.z].xyz - origin));
+    }
+    float norm = 0.0;
+    for (uint j = t; j < (uint)mesh.particleCount; j += VOLUME_GROUP_SIZE)
+        norm += _VolumeGradients[mesh.particleStart + j].w;
+    sharedVolume[t] = volume;
+    sharedNorm[t] = norm;
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint stride = VOLUME_GROUP_SIZE / 2; stride > 0; stride >>= 1)
+    {
+        if (t < stride)
+        {
+            sharedVolume[t] += sharedVolume[t + stride];
+            sharedNorm[t] += sharedNorm[t + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (t == 0)
+    {
+        float currentVolume = sharedVolume[0] / 6.0;
+        float constraint = currentVolume - mesh.properties.z;
+        float alphaTilde = mesh.properties.w / (_SubstepDt * _SubstepDt);
+        float lambda = _FirstIteration != 0 ? 0.0 : _VolumeStates[_MeshIndex].x;
+        float denominator = sharedNorm[0] + alphaTilde;
+        float dLambda = denominator > 1e-30 ? (-constraint - alphaTilde * lambda) / denominator : 0.0;
+        _VolumeStates[_MeshIndex] = float4(lambda + dLambda, dLambda, currentVolume, sharedNorm[0]);
+    }
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void VolumeApply(uint3 id : SV_DispatchThreadID)
+{
+    TriangleMesh mesh = _Meshes[_MeshIndex];
+    if (id.x >= (uint)mesh.particleCount)
+        return;
+
+    uint slot = _MeshParticles[mesh.particleStart + id.x];
+    float4 x = _Positions[slot];
+    float3 gradient = _VolumeGradients[mesh.particleStart + id.x].xyz;
+    x.xyz += x.w * _VolumeStates[_MeshIndex].y * gradient;
+    _Positions[slot] = x;
+}

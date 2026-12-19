@@ -1,0 +1,130 @@
+// Render vertices of cloth and ropes, built on the GPU from the particle buffers each frame (no readback). The
+// SolverMesh shader draws them with an index buffer.
+//   GatherCloth     one render vertex per thread: position and normal of its particle
+//   BuildRopeTube   a tube along a Catmull-Rom spline through the rope particles and a sphere around the weight
+
+#pragma kernel GatherCloth
+#pragma kernel BuildRopeTube
+
+#define THREAD_GROUP_SIZE 64
+
+struct MeshVertex
+{
+    float3 position;   // solver space
+    float3 normal;
+};
+
+StructuredBuffer<float4> _Positions;      // xyz position, w inverse mass
+StructuredBuffer<float4> _Normals;        // per particle slot, from TriangleMeshes.compute
+StructuredBuffer<int> _VertexSlots;       // cloth: particle slot of every render vertex; rope: slots in order
+StructuredBuffer<int2> _RopeNeighbors;    // rope: index of the previous and next particle along intact links
+StructuredBuffer<float3> _SphereOffsets;  // unit sphere, positions equal normals
+RWStructuredBuffer<MeshVertex> _MeshVertices;
+uint _VertexCount;
+uint _RopeParticles;
+uint _RopeSides;
+uint _RopeSubdivisions;                   // rings per link
+float _RopeRadius;
+uint _SphereVertexCount;
+float _WeightRadius;
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void GatherCloth(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _VertexCount)
+        return;
+
+    int slot = _VertexSlots[id.x];
+    float3 normal = _Normals[slot].xyz;
+    MeshVertex v;
+    v.position = _Positions[slot].xyz;
+    // Normals are zero until the solver computed them once; the shader must never normalise a zero vector.
+    v.normal = dot(normal, normal) > 0.5 ? normal : float3(0.0, 1.0, 0.0);
+    _MeshVertices[id.x] = v;
+}
+
+float3 RopeParticle(int index)
+{
+    return _Positions[_VertexSlots[index]].xyz;
+}
+
+// Uniform Catmull-Rom segment from p1 (t = 0) to p2 (t = 1) and its derivative.
+float3 CatmullRom(float3 p0, float3 p1, float3 p2, float3 p3, float t)
+{
+    return 0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * (t * t) +
+        (3.0 * p1 - p0 - 3.0 * p2 + p3) * (t * t * t));
+}
+
+float3 CatmullRomDerivative(float3 p0, float3 p1, float3 p2, float3 p3, float t)
+{
+    return 0.5 * ((p2 - p0) + 2.0 * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t +
+        3.0 * (3.0 * p1 - p0 - 3.0 * p2 + p3) * (t * t));
+}
+
+// _RopeSubdivisions rings per link of _RopeSides vertices each, on a Catmull-Rom spline through the particles, so
+// the tube is round where the rope bends (the spline passes through every particle, where the rings lie exactly).
+// One thread walks the whole rope so that the ring frame can be carried along it (parallel transport by
+// projection): the tube does not twist or flip where the rope turns, unlike frames built from a fixed reference
+// direction, which flip where the rope becomes parallel to it. Neighbours are taken along intact links only, so
+// the ends at a broken link belong to their own piece; the rings inside a broken link are computed but not drawn.
+[numthreads(1, 1, 1)]
+void BuildRopeTube(uint3 id : SV_DispatchThreadID)
+{
+    uint n = _RopeParticles;
+    uint subdivisions = max(_RopeSubdivisions, 1u);
+    uint rings = (n - 1) * subdivisions + 1;
+    float3 tangent = RopeParticle(1) - RopeParticle(0);
+    tangent = dot(tangent, tangent) > 1e-16 ? normalize(tangent) : float3(0.0, -1.0, 0.0);
+    float3 helper = abs(tangent.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
+    float3 normal = normalize(cross(helper, tangent));
+
+    for (uint ring = 0; ring < rings; ring++)
+    {
+        uint i = min(ring / subdivisions, n - 1);
+        uint step = ring - i * subdivisions;
+        int2 around = _RopeNeighbors[i];
+        float3 p1 = RopeParticle(i);
+        float3 center = p1;
+        float3 direction = RopeParticle(around.y) - RopeParticle(around.x);
+        if (step != 0 && around.y == (int)(i + 1))
+        {
+            float t = (float)step / subdivisions;
+            float3 p0 = RopeParticle(around.x);
+            float3 p2 = RopeParticle(i + 1);
+            float3 p3 = RopeParticle(_RopeNeighbors[i + 1].y);
+            center = CatmullRom(p0, p1, p2, p3, t);
+            direction = CatmullRomDerivative(p0, p1, p2, p3, t);
+        }
+        float length2 = dot(direction, direction);
+        if (length2 > 1e-16)
+            tangent = direction * rsqrt(length2);
+
+        // Remove the tangential part of the previous normal; keep the old frame where the rope folds onto itself.
+        float3 projected = normal - dot(normal, tangent) * tangent;
+        float projected2 = dot(projected, projected);
+        if (projected2 > 1e-8)
+            normal = projected * rsqrt(projected2);
+        float3 binormal = cross(tangent, normal);
+
+        for (uint k = 0; k < _RopeSides; k++)
+        {
+            float angle = 6.28318530718 * k / _RopeSides;
+            float3 radial = cos(angle) * normal + sin(angle) * binormal;
+            MeshVertex v;
+            v.position = center + _RopeRadius * radial;
+            v.normal = radial;
+            _MeshVertices[ring * _RopeSides + k] = v;
+        }
+    }
+
+    float3 weight = RopeParticle(n - 1);
+    uint sphereStart = rings * _RopeSides;
+    for (uint s = 0; s < _SphereVertexCount; s++)
+    {
+        float3 offset = _SphereOffsets[s];
+        MeshVertex v;
+        v.position = weight + _WeightRadius * offset;
+        v.normal = offset;
+        _MeshVertices[sphereStart + s] = v;
+    }
+}

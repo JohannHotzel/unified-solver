@@ -114,6 +114,7 @@ namespace UnifiedSolver.Tests
             var positionBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, 16);
             var phaseBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, sizeof(int));
             var activeBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, sizeof(uint));
+            var restBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, 16);
             var grid = new NeighborGrid(Capacity);
             var cmd = new CommandBuffer();
             try
@@ -121,7 +122,9 @@ namespace UnifiedSolver.Tests
                 positionBuffer.SetData(positions);
                 phaseBuffer.SetData(phases);
                 activeBuffer.SetData(active);
-                grid.RecordBuild(cmd, positionBuffer, phaseBuffer, activeBuffer, active.Length, SearchRadius);
+                restBuffer.SetData(new Vector4[Capacity]);
+                grid.RecordBuild(cmd, positionBuffer, phaseBuffer, restBuffer, activeBuffer, active.Length,
+                    SearchRadius, 0f);
                 Graphics.ExecuteCommandBuffer(cmd);
 
                 var neighbors = new uint[Capacity * NeighborGrid.MaxNeighbors];
@@ -135,6 +138,7 @@ namespace UnifiedSolver.Tests
                 cmd.Release();
                 grid.Dispose();
                 activeBuffer.Release();
+                restBuffer.Release();
                 phaseBuffer.Release();
                 positionBuffer.Release();
             }

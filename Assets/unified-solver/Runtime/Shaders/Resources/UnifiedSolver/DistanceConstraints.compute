@@ -1,21 +1,68 @@
-// XPBD distance constraints, one thread per constraint. Position deltas are scattered to both particles with
-// fixed-point atomics and applied afterwards by ApplyDeltas (Jacobi with averaging, Flex Eq. 12-13).
+// XPBD distance constraints (XPBD Eq. 18, with damping Eq. 26 / Small Steps Eq. 8), one thread per constraint.
+//
+// The CPU colours the constraint graph so that no two constraints of one colour move the same particle
+// (graph colouring, PBD tutorial Sec. 6.1.1; kinematic particles do not count, they are never moved). The
+// constraints are listed colour by colour in _ConstraintOrder, followed by those that did not fit into the colour
+// budget.
+//
+// SolveColored runs once per colour: a Gauss-Seidel sweep over the colours. Every constraint sees the corrections
+// of the colours before it, so a constraint removes its whole error in one pass and stiff cloth or chains need far
+// fewer substeps than with Jacobi, where each particle receives only about 1/n of the corrections of its n
+// constraints. The sweep accumulates its corrections in _Displacements, which are small and therefore precise, and
+// the particle positions are only updated once by ApplyDisplacements: writing positions after every colour would
+// round them to their float32 ulp a dozen times per substep, which at many substeps (corrections of a few ulp)
+// biases resting shapes and adds velocity noise.
+//
+// The rest are solved with Jacobi and mass splitting (Tonge et al. 2012, named as the alternative to constraint
+// averaging in the PBD tutorial, Sec. 6.1.2): Count counts the n_i remaining constraints of every particle, Solve
+// treats each particle with the split mass m_i / n_i and scatters its deltas with fixed-point atomics, and
+// ApplyDeltas divides by n_i. For stiff constraints this is the averaging of Flex Eq. 12-13; compliant constraints
+// keep their physical compliance (plain averaging makes them n_i times softer) and momentum is conserved.
+//
+// In both, |lambda| / dt^2 is the constraint force of a substep (XPBD Sec. 4.1). Tethers are unilateral (they only
+// pull). A breakable constraint breaks when the overload is sustained and still present: both the force of this
+// substep and its exponential moving average over about one time step (weight 1/substeps per substep) exceed the
+// break force. It then stops acting at once and is reported for removal on the CPU.
+// Neither test alone suffices, because the solver's own residual error shows up as force: an inextensible link
+// under tension F is left stretched by about F dt^2 w in every substep, and when another link of the rope breaks,
+// that stretch is removed in the next substep with a multiplier of up to the tension it held. Judged per substep,
+// such a spike breaks further links along the rope. The average filters spikes, but it remembers the load after
+// the rope was released, and along a light rope the tension is nearly uniform, so the averages of many links pass
+// the break force within a few substeps of the first; requiring the present force as well stops them, because a
+// released rope carries none. The release itself travels only a few links per substep (one per colour), while the
+// tension along a light rope is nearly uniform, so links the release has not reached yet may still pass their break
+// force: constraints in a break group therefore break one at a time, at most once per time step (like the tear rate
+// of other PBD engines), and the first one claims the group with an atomic compare-exchange.
 
-#pragma kernel SolveDistanceConstraints
+#pragma kernel SolveColored
+#pragma kernel Count
+#pragma kernel Solve
 
 #include "../../SolverCommon.hlsl"
 
 StructuredBuffer<DistanceConstraint> _DistanceConstraints;
-RWStructuredBuffer<float> _DistanceLambdas;
-uint _ConstraintCount;
+StructuredBuffer<int> _ConstraintOrder;   // constraint ids, colour by colour, then the Jacobi rest
+RWStructuredBuffer<float4> _DistanceLambdas; // multiplier of this substep, smoothed force, generation (asfloat)
+RWStructuredBuffer<int> _DistanceBroken;  // generation the constraint broke in, 0 while intact
+RWStructuredBuffer<uint> _BrokenList;     // [0] count, then (id, generation) pairs
+uint _BrokenListCapacity;
+RWStructuredBuffer<uint> _BreakGroups;    // per group: 1 + substep counter of its last break, 0 never
+uint _SubstepCounter;                     // substeps since the solver was created
+uint _BreakCooldown;                      // substeps per time step
+uint _RangeStart;                         // the part of _ConstraintOrder this dispatch solves
+uint _RangeCount;
 
 StructuredBuffer<float4> _Positions;      // xyz position, w inverse mass
+RWStructuredBuffer<float4> _Displacements; // xyz correction of the colour sweep, added by ApplyDisplacements
 StructuredBuffer<float4> _PrevPositions;  // positions at the start of the substep (x_n)
 RWStructuredBuffer<int> _Deltas;
 
 float _SubstepDt;
 int _FirstIteration;
+int _LastIteration;
+float _ForceSmoothing;                    // weight of a substep's force in the moving average: 1 / substeps
 
+// The count slot of the accumulator was filled by Count.
 void AddDelta(uint slot, float3 delta)
 {
     int3 encoded = EncodeDelta(delta);
@@ -23,52 +70,213 @@ void AddDelta(uint slot, float3 delta)
     InterlockedAdd(_Deltas[base + 0], encoded.x);
     InterlockedAdd(_Deltas[base + 1], encoded.y);
     InterlockedAdd(_Deltas[base + 2], encoded.z);
-    InterlockedAdd(_Deltas[base + 3], 1);
+}
+
+float ConstraintCount(uint slot)
+{
+    return (float)_Deltas[slot * DELTA_STRIDE + 3];
+}
+
+void Break(uint id, int generation)
+{
+    _DistanceBroken[id] = generation;
+    uint index;
+    InterlockedAdd(_BrokenList[0], 1u, index);
+    if (index < _BrokenListCapacity)
+    {
+        _BrokenList[1 + 2 * index] = id;
+        _BrokenList[2 + 2 * index] = (uint)generation;
+    }
+}
+
+// The multiplier starts at zero in every substep (XPBD Alg. 1, line 4).
+float StartLambda(uint id)
+{
+    return _FirstIteration != 0 ? 0.0 : _DistanceLambdas[id].x;
+}
+
+// Whether the constraint may break now: always without a break group; in a group only if no constraint of the group
+// broke within the last time step, and only the first of those that try in the same substep.
+bool ClaimBreak(DistanceConstraint c)
+{
+    bool claimed = true;
+    if (c.breakGroup > 0)
+    {
+        uint last = _BreakGroups[c.breakGroup];
+        uint now = _SubstepCounter + 1;
+        claimed = false;
+        if (last == 0 || now - last >= _BreakCooldown)
+        {
+            uint original;
+            InterlockedCompareExchange(_BreakGroups[c.breakGroup], last, now, original);
+            claimed = original == last;
+        }
+    }
+    return claimed;
+}
+
+// Stores the multiplier of this iteration; after the last iteration of a substep its force also enters the moving
+// average, which starts from zero for a constraint that is new in this slot. Returns the average.
+float StoreLambda(DistanceConstraint c, uint id, float lambda)
+{
+    float4 state = _DistanceLambdas[id];
+    state.x = lambda;
+    if (_LastIteration != 0)
+    {
+        float force = abs(lambda) / (_SubstepDt * _SubstepDt);
+        float average = asint(state.z) == c.generation ? state.y : 0.0;
+        state.y = average + (force - average) * _ForceSmoothing;
+        state.z = asfloat(c.generation);
+    }
+    _DistanceLambdas[id] = state;
+    return state.y;
+}
+
+bool IsLive(DistanceConstraint c, uint id)
+{
+    return c.particleA >= 0 && _DistanceBroken[id] != c.generation;
+}
+
+// Whether a live constraint with the separation d = x_b - x_a acts in this iteration. A slack tether or strut does
+// not: while its multiplier is zero and its particles are on the side of its length where it would not pull (tether)
+// or push (strut), it must not dilute the split masses of the constraints that do act. Count and Solve evaluate
+// this on the same data and agree.
+bool Acts(DistanceConstraint c, float lambda, float3 d)
+{
+    float length2 = dot(d, d);
+    float rest2 = c.restLength * c.restLength;
+    bool tetherActs = lambda < 0.0 || length2 > rest2;
+    bool strutActs = lambda > 0.0 || length2 < rest2;
+    return (c.flags & DISTANCE_TETHER) != 0 ? tetherActs : (c.flags & DISTANCE_STRUT) != 0 ? strutActs : true;
+}
+
+// XPBD update of one constraint with the separation d = x_b - x_a, the relative motion since the start of the
+// substep (x_b - x_b,n) - (x_a - x_a,n) and the inverse masses wA, wB (split or not). Returns the multiplier change
+// and the unit direction n from a to b; the change is 0 if there is nothing to do. Stores the new multiplier and
+// breaks the constraint if its force is exceeded (the change is then 0 as well: it stops acting at once).
+float SolveConstraint(DistanceConstraint c, uint id, float lambda, float3 d, float3 motion, float wA, float wB,
+    out float3 n)
+{
+    float dLambda = 0.0;
+    float wSum = wA + wB;
+    float len = length(d);
+    n = len > 1e-9 ? d / len : float3(0.0, 0.0, 0.0);
+    if (wSum > 0.0 && len > 1e-9)
+    {
+        // C(x) = |b - a| - l, grad_b C = n, grad_a C = -n.
+        float constraint = len - c.restLength;
+
+        // alpha~ = alpha / dt^2, gamma = alpha~ beta~ / dt with beta~ = dt^2 beta (XPBD Eq. 26).
+        float alphaTilde = c.compliance / (_SubstepDt * _SubstepDt);
+        float gamma = c.compliance * c.damping / _SubstepDt;
+
+        // grad C (x - x_n): relative motion along the constraint since the start of the substep.
+        float relativeMotion = dot(n, motion);
+
+        dLambda = (-constraint - alphaTilde * lambda - gamma * relativeMotion) / ((1.0 + gamma) * wSum + alphaTilde);
+
+        // Tethers and struts are inequality constraints: the total multiplier of a tether may only pull
+        // (lambda <= 0), that of a strut only push (lambda >= 0), so a slack one does nothing.
+        if ((c.flags & DISTANCE_TETHER) != 0)
+            dLambda = min(lambda + dLambda, 0.0) - lambda;
+        if ((c.flags & DISTANCE_STRUT) != 0)
+            dLambda = max(lambda + dLambda, 0.0) - lambda;
+    }
+
+    lambda += dLambda;
+    float average = StoreLambda(c, id, lambda);
+    float force = abs(lambda) / (_SubstepDt * _SubstepDt);
+    if (c.breakForce > 0.0 && _LastIteration != 0 && average > c.breakForce && force > c.breakForce &&
+        ClaimBreak(c))
+    {
+        Break(id, c.generation);
+        dLambda = 0.0;
+    }
+    return dLambda;
+}
+
+// One colour of the Gauss-Seidel sweep: no other thread of this dispatch moves a or b.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void SolveColored(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _RangeCount)
+        return;
+
+    uint ci = (uint)_ConstraintOrder[_RangeStart + id.x];
+    DistanceConstraint c = _DistanceConstraints[ci];
+    if (!IsLive(c, ci))
+        return;
+
+    // x = position + displacement; the separation is formed from the differences of both, without rounding the
+    // sums to the precision of the positions.
+    float4 a = _Positions[c.particleA];
+    float4 b = _Positions[c.particleB];
+    float3 da = _Displacements[c.particleA].xyz;
+    float3 db = _Displacements[c.particleB].xyz;
+    float3 d = (b.xyz - a.xyz) + (db - da);
+    float3 motion = ((b.xyz - _PrevPositions[c.particleB].xyz) - (a.xyz - _PrevPositions[c.particleA].xyz)) +
+        (db - da);
+
+    float lambda = StartLambda(ci);
+    float3 n = float3(0.0, 0.0, 0.0);
+    float dLambda = 0.0;
+    if (Acts(c, lambda, d))
+        dLambda = SolveConstraint(c, ci, lambda, d, motion, a.w, b.w, n);
+    else
+        StoreLambda(c, ci, lambda);
+
+    // XPBD Eq. 17: dx = M^-1 grad C^T dLambda. Kinematic particles are never moved.
+    if (a.w > 0.0 && dLambda != 0.0)
+        _Displacements[c.particleA] = float4(da - a.w * dLambda * n, 0.0);
+    if (b.w > 0.0 && dLambda != 0.0)
+        _Displacements[c.particleB] = float4(db + b.w * dLambda * n, 0.0);
 }
 
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
-void SolveDistanceConstraints(uint3 id : SV_DispatchThreadID)
+void Count(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= _ConstraintCount)
+    if (id.x >= _RangeCount)
         return;
 
-    DistanceConstraint c = _DistanceConstraints[id.x];
-    if (c.particleA < 0)
+    uint ci = (uint)_ConstraintOrder[_RangeStart + id.x];
+    DistanceConstraint c = _DistanceConstraints[ci];
+    if (IsLive(c, ci) && Acts(c, StartLambda(ci), _Positions[c.particleB].xyz - _Positions[c.particleA].xyz))
+    {
+        InterlockedAdd(_Deltas[c.particleA * DELTA_STRIDE + 3], 1);
+        InterlockedAdd(_Deltas[c.particleB * DELTA_STRIDE + 3], 1);
+    }
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void Solve(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _RangeCount)
         return;
 
-    // The multiplier starts at zero in every substep (XPBD Alg. 1, line 4).
-    float lambda = _FirstIteration != 0 ? 0.0 : _DistanceLambdas[id.x];
+    uint ci = (uint)_ConstraintOrder[_RangeStart + id.x];
+    DistanceConstraint c = _DistanceConstraints[ci];
+    if (!IsLive(c, ci))
+        return;
 
     float4 a = _Positions[c.particleA];
     float4 b = _Positions[c.particleB];
-    float wSum = a.w + b.w;
     float3 d = b.xyz - a.xyz;
-    float len = length(d);
-    if (wSum <= 0.0 || len < 1e-9)
+    float lambda = StartLambda(ci);
+    if (!Acts(c, lambda, d))
     {
-        _DistanceLambdas[id.x] = lambda;
+        StoreLambda(c, ci, lambda);
         return;
     }
 
-    // C(x) = |b - a| - l, grad_b C = n, grad_a C = -n.
-    float3 n = d / len;
-    float constraint = len - c.restLength;
-
-    // alpha~ = alpha / dt^2, gamma = alpha~ beta~ / dt with beta~ = dt^2 beta (XPBD Eq. 26).
-    float alphaTilde = c.compliance / (_SubstepDt * _SubstepDt);
-    float gamma = c.compliance * c.damping / _SubstepDt;
-
-    // grad C (x - x_n): relative motion along the constraint since the start of the substep.
-    float3 motionA = a.xyz - _PrevPositions[c.particleA].xyz;
-    float3 motionB = b.xyz - _PrevPositions[c.particleB].xyz;
-    float relativeMotion = dot(n, motionB - motionA);
-
-    // XPBD Eq. 26 (Eq. 18 for gamma = 0).
-    float dLambda = (-constraint - alphaTilde * lambda - gamma * relativeMotion)
-        / ((1.0 + gamma) * wSum + alphaTilde);
-    _DistanceLambdas[id.x] = lambda + dLambda;
-
-    // XPBD Eq. 17: dx = M^-1 grad C^T dLambda.
-    AddDelta(c.particleA, -a.w * dLambda * n);
-    AddDelta(c.particleB, b.w * dLambda * n);
+    // Split inverse masses n_i / m_i; ApplyDeltas divides the sum by n_i again.
+    float wA = a.w * ConstraintCount(c.particleA);
+    float wB = b.w * ConstraintCount(c.particleB);
+    float3 motion = (b.xyz - _PrevPositions[c.particleB].xyz) - (a.xyz - _PrevPositions[c.particleA].xyz);
+    float3 n;
+    float dLambda = SolveConstraint(c, ci, lambda, d, motion, wA, wB, n);
+    if (dLambda != 0.0)
+    {
+        AddDelta(c.particleA, -wA * dLambda * n);
+        AddDelta(c.particleB, wB * dLambda * n);
+    }
 }

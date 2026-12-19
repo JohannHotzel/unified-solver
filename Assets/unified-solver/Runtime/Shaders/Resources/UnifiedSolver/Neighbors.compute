@@ -12,6 +12,7 @@
 
 StructuredBuffer<float4> _Positions;      // xyz position, w inverse mass
 StructuredBuffer<int> _Phases;
+StructuredBuffer<float4> _RestPositions;  // xyz rest position, w 1 if set
 StructuredBuffer<uint> _ActiveSlots;
 uint _ActiveCount;
 
@@ -27,6 +28,7 @@ RWStructuredBuffer<uint> _NeighborCounts; // per particle slot
 uint _TableSize;
 float _InvCellSize;
 float _SearchRadius;
+float _RestFilterDistance;
 
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void ClearCells(uint3 id : SV_DispatchThreadID)
@@ -67,6 +69,8 @@ void BuildNeighbors(uint3 id : SV_DispatchThreadID)
     uint slot = _ActiveSlots[id.x];
     float4 xi = _Positions[slot];
     int phase = _Phases[slot];
+    float4 restI = _RestPositions[slot];
+    float restFilterSq = _RestFilterDistance * _RestFilterDistance;
     int3 cell = CellCoord(xi.xyz, _InvCellSize);
     float radiusSq = _SearchRadius * _SearchRadius;
     uint count = 0;
@@ -94,8 +98,20 @@ void BuildNeighbors(uint3 id : SV_DispatchThreadID)
                 continue;
             if (xi.w <= 0.0 && xj.w <= 0.0)
                 continue;
-            if (!PhasesCollide(phase, _Phases[other]))
+            int otherPhase = _Phases[other];
+            if (!PhasesCollide(phase, otherPhase))
                 continue;
+
+            // Self-collision of cloth and ropes: particles of the same group that are closer than the contact
+            // distance in their rest pose (neighbours along the mesh) would fight the constraints that hold them
+            // there, so they never collide (Flex Sec. 8).
+            float4 restJ = _RestPositions[other];
+            if (restI.w > 0.0 && restJ.w > 0.0 && ((phase ^ otherPhase) & PHASE_GROUP_MASK) == 0)
+            {
+                float3 restD = restI.xyz - restJ.xyz;
+                if (dot(restD, restD) < restFilterSq)
+                    continue;
+            }
 
             if (count < MAX_NEIGHBORS)
                 _Neighbors[slot * MAX_NEIGHBORS + count] = other;

@@ -4,6 +4,7 @@
 #pragma kernel WriteParticles
 #pragma kernel Predict
 #pragma kernel ApplyDeltas
+#pragma kernel ApplyDisplacements
 #pragma kernel CollideGround
 #pragma kernel UpdateVelocities
 
@@ -16,6 +17,9 @@ RWStructuredBuffer<float4> _StepStart;      // positions at the start of the ste
 RWStructuredBuffer<float4> _Velocities;     // xyz velocity, w unused
 RWStructuredBuffer<int> _Phases;
 RWStructuredBuffer<int> _Deltas;            // DELTA_STRIDE ints per particle
+RWStructuredBuffer<float4> _Displacements;  // corrections of the distance constraint colour sweep
+StructuredBuffer<float4> _ExternalDeltaV;   // velocity change from external forces (aerodynamics)
+uint _UseExternalDeltaV;
 
 StructuredBuffer<uint> _ActiveSlots;
 uint _ActiveCount;
@@ -26,6 +30,7 @@ uint _WriteCount;
 
 float _SubstepDt;
 float3 _Gravity;
+float _VelocityDecay;           // e^(-damping dt), viscous damping of dynamic particles
 float _Relaxation;
 float _ParticleRadius;
 float4 _GroundPlane;            // xyz unit normal, w offset: signed distance = dot(n, x) + w
@@ -59,8 +64,8 @@ void WriteParticles(uint3 id : SV_DispatchThreadID)
     ClearDeltas(slot);
 }
 
-// x_n <- x, v~ <- v + dt g (dynamic particles only), x~ <- x_n + dt v~. Kinematic particles (w = 0) keep moving
-// with their velocity but feel no gravity. v~ stays in _Velocities and x~ is also kept in _Predicted, because
+// x_n <- x, v~ <- v e^(-c dt) + dt g (dynamic particles only), x~ <- x_n + dt v~. Kinematic particles (w = 0) keep
+// moving with their velocity but feel no gravity or damping. v~ stays in _Velocities and x~ is also kept in _Predicted, because
 // UpdateVelocities needs both bit for bit.
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void Predict(uint3 id : SV_DispatchThreadID)
@@ -76,7 +81,11 @@ void Predict(uint3 id : SV_DispatchThreadID)
     if (_FirstSubstep != 0)
         _StepStart[slot] = x;
     if (x.w > 0.0)
-        v += _Gravity * _SubstepDt;
+    {
+        v = v * _VelocityDecay + _Gravity * _SubstepDt;
+        if (_UseExternalDeltaV != 0)
+            v += _ExternalDeltaV[slot].xyz;
+    }
     x.xyz += v * _SubstepDt;
 
     _Positions[slot] = x;
@@ -85,7 +94,9 @@ void Predict(uint3 id : SV_DispatchThreadID)
 }
 
 // Jacobi update with constraint averaging and successive over-relaxation (Flex Eq. 12-13):
-// x_i <- x_i + omega / n_i * sum_j dx_ij. Also clears the accumulator for the next constraint group.
+// x_i <- x_i + omega / n_i * sum_j dx_ij. Distance constraints scale their deltas by n_i (mass splitting, see
+// DistanceConstraints.compute), so for them this is the plain XPBD update times omega. Also clears the accumulator
+// for the next constraint group.
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void ApplyDeltas(uint3 id : SV_DispatchThreadID)
 {
@@ -103,6 +114,25 @@ void ApplyDeltas(uint3 id : SV_DispatchThreadID)
     x.xyz += DecodeDelta(delta) * (_Relaxation / count);
     _Positions[slot] = x;
     ClearDeltas(slot);
+}
+
+// Adds the corrections of the distance constraint colour sweep (see DistanceConstraints.compute) in one rounding
+// and clears them for the next substep.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void ApplyDisplacements(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float4 d = _Displacements[slot];
+    if (any(d.xyz != 0.0))
+    {
+        float4 x = _Positions[slot];
+        x.xyz += d.xyz;
+        _Positions[slot] = x;
+        _Displacements[slot] = float4(0.0, 0.0, 0.0, 0.0);
+    }
 }
 
 // Ground plane contact C(x) = n.x + d - r >= 0, solved per particle with zero compliance. Overlap that already

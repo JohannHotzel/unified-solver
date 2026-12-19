@@ -21,6 +21,7 @@ namespace UnifiedSolver
         static readonly int TableSizeId = Shader.PropertyToID("_TableSize");
         static readonly int InvCellSizeId = Shader.PropertyToID("_InvCellSize");
         static readonly int SearchRadiusId = Shader.PropertyToID("_SearchRadius");
+        static readonly int RestFilterDistanceId = Shader.PropertyToID("_RestFilterDistance");
 
         readonly ComputeShader shader;
         readonly int clearKernel;
@@ -67,8 +68,11 @@ namespace UnifiedSolver
         /// Records the grid build and the neighbour lists for the current positions. Pairs closer than
         /// <paramref name="searchRadius"/> that may collide according to their phases become neighbours.
         /// </summary>
+        /// <param name="restPositions">float4 per slot: rest position, w = 1 if set (self-collision filter).</param>
+        /// <param name="restFilterDistance">Particles of one group closer than this at rest never collide.</param>
         public void RecordBuild(CommandBuffer cmd, GraphicsBuffer positions, GraphicsBuffer phases,
-            GraphicsBuffer activeSlots, int activeCount, float searchRadius)
+            GraphicsBuffer restPositions, GraphicsBuffer activeSlots, int activeCount, float searchRadius,
+            float restFilterDistance)
         {
             if (activeCount <= 0)
                 return;
@@ -80,6 +84,7 @@ namespace UnifiedSolver
             cmd.SetComputeIntParam(shader, ShaderIds.ActiveCount, activeCount);
             cmd.SetComputeFloatParam(shader, InvCellSizeId, 1f / searchRadius);
             cmd.SetComputeFloatParam(shader, SearchRadiusId, searchRadius);
+            cmd.SetComputeFloatParam(shader, RestFilterDistanceId, restFilterDistance);
 
             cmd.SetComputeBufferParam(shader, clearKernel, CellStartsId, CellStarts);
             cmd.DispatchCompute(shader, clearKernel, SolverShaders.GroupCount(TableSize + 1), 1, 1);
@@ -102,6 +107,7 @@ namespace UnifiedSolver
 
             cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.Positions, positions);
             cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.Phases, phases);
+            cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.RestPositions, restPositions);
             cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.ActiveSlots, activeSlots);
             cmd.SetComputeBufferParam(shader, neighborsKernel, CellStartsId, CellStarts);
             cmd.SetComputeBufferParam(shader, neighborsKernel, SortedSlotsId, SortedSlots);

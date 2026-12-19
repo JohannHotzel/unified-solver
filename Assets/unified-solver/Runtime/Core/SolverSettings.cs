@@ -26,6 +26,7 @@ namespace UnifiedSolver
         public const float MaxCollisionMargin = 1.5f;
         public const float MaxFriction = 2f;
         public const float MaxStackMassScale = 100f;
+        public const float MaxDamping = 100f;
 
         public const float DefaultMaxDepenetrationSpeed = 1f;
 
@@ -64,6 +65,15 @@ namespace UnifiedSolver
         [Header("Forces and collision")]
         [Tooltip("Gravity in solver space, in m/s².")]
         public Vector3 gravity = DefaultGravity;
+
+        [Tooltip("Velocity of the air in m/s, in solver space. Acts on triangle meshes with drag or lift (Flex §8).")]
+        public Vector3 wind = Vector3.zero;
+
+        [Tooltip("Viscous damping of all particle velocities in 1/s, like NVIDIA Flex's damping parameter: " +
+            "v ← v·e^(−damping·Δt) every substep. It leaves resting states unchanged, unlike constraint damping, " +
+            "which with one iteration per substep also makes compliant constraints sag more.")]
+        [Range(0f, MaxDamping)]
+        public float damping = 0f;
 
         [Tooltip("Collide particles with the plane y = 0 of the solver space.")]
         public bool groundPlane = true;
@@ -115,6 +125,9 @@ namespace UnifiedSolver
                 : Mathf.Clamp(particleRadius, MinParticleRadius, MaxParticleRadius);
             if (!IsFinite(gravity))
                 gravity = DefaultGravity;
+            if (!IsFinite(wind))
+                wind = Vector3.zero;
+            damping = float.IsNaN(damping) ? 0f : Mathf.Clamp(damping, 0f, MaxDamping);
             maxDepenetrationSpeed = float.IsNaN(maxDepenetrationSpeed)
                 ? DefaultMaxDepenetrationSpeed
                 : Mathf.Clamp(maxDepenetrationSpeed, 0f, MaxDepenetrationSpeedLimit);

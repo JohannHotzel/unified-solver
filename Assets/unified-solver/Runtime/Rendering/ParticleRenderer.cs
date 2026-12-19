@@ -58,8 +58,8 @@ namespace UnifiedSolver.Rendering
 
         void OnDisable()
         {
-            DestroyRuntimeObject(material);
-            DestroyRuntimeObject(mesh);
+            RenderingUtility.DestroyRuntimeObject(material);
+            RenderingUtility.DestroyRuntimeObject(mesh);
             material = null;
             mesh = null;
         }
@@ -72,7 +72,7 @@ namespace UnifiedSolver.Rendering
 
             if (mesh == null || meshSegments != sphereSegments)
             {
-                DestroyRuntimeObject(mesh);
+                RenderingUtility.DestroyRuntimeObject(mesh);
                 mesh = SphereMesh.Create(sphereSegments);
                 meshSegments = sphereSegments;
             }
@@ -89,34 +89,13 @@ namespace UnifiedSolver.Rendering
 
             var renderParams = new RenderParams(material)
             {
-                worldBounds = TransformBounds(transform.localToWorldMatrix, bounds),
+                worldBounds = RenderingUtility.TransformBounds(transform.localToWorldMatrix, bounds),
                 matProps = properties,
                 shadowCastingMode = shadowCasting,
                 receiveShadows = receiveShadows,
                 layer = gameObject.layer,
             };
             Graphics.RenderMeshPrimitives(renderParams, mesh, 0, core.ActiveCount);
-        }
-
-        static Bounds TransformBounds(Matrix4x4 matrix, Bounds local)
-        {
-            Vector3 center = matrix.MultiplyPoint3x4(local.center);
-            Vector3 e = local.extents;
-            var extents = new Vector3(
-                Mathf.Abs(matrix.m00) * e.x + Mathf.Abs(matrix.m01) * e.y + Mathf.Abs(matrix.m02) * e.z,
-                Mathf.Abs(matrix.m10) * e.x + Mathf.Abs(matrix.m11) * e.y + Mathf.Abs(matrix.m12) * e.z,
-                Mathf.Abs(matrix.m20) * e.x + Mathf.Abs(matrix.m21) * e.y + Mathf.Abs(matrix.m22) * e.z);
-            return new Bounds(center, extents * 2f);
-        }
-
-        static void DestroyRuntimeObject(Object obj)
-        {
-            if (obj == null)
-                return;
-            if (Application.isPlaying)
-                Destroy(obj);
-            else
-                DestroyImmediate(obj);
         }
     }
 }

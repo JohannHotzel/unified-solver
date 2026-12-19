@@ -24,11 +24,13 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
      F toggles friction, R rebuilds.
    - `03_Colliders`: sand in a rotating drum of box colliders, and sand poured onto a mesh collider (the bunny as a
      signed distance field). F toggles friction, Space starts and stops the drum, R rebuilds.
+   - `04_ClothAndRopes`: a flag in the wind, a sheet draped over the bunny, a balloon, a rope pendulum that snaps
+     at 45 N and an unbreakable rope. W toggles the wind, R rebuilds.
 3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
    `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
 
-Particles live in the space of the solver's transform. Until actor components exist (phase 4), particles and
-constraints are created through `Solver.Core`:
+Particles live in the space of the solver's transform. Cloth and ropes have components (below); anything else is
+built from particles and constraints through `Solver.Core`:
 
 ```csharp
 SolverCore core = solver.Core;
@@ -47,6 +49,32 @@ A new core starts empty, so re-create particles in `Solver.CoreCreated` (see `Ch
 Particles collide when their groups differ, or when both have the self-collide flag
 (`ParticlePhase.Make(group, ParticlePhase.SelfCollide)`). Contacts use one particle radius per solver
 (`SolverSettings.particleRadius`) and the friction coefficients in `SolverSettings`.
+
+## Cloth and ropes
+
+Add **Unified Solver → Cloth** to a child of a solver. It turns a mesh into cloth: every distinct vertex
+position becomes a particle (seams are welded), every edge a stretch constraint and every pair of triangles a
+bending constraint. Without a mesh it uses a 1 × 1 m grid; `ClothMeshes.Grid` and `ClothMeshes.Icosphere` create
+suitable meshes in code. Pin regions (boxes in mesh space) hold vertices in place and follow the transform. The
+settings cover areal density, stretch and bending compliance (0 = inextensible), tethers to the pins, self-collision,
+air drag and lift (with `SolverSettings.wind`) and, for closed meshes, a pressure: the enclosed volume is held at
+pressure × rest volume, so 1 keeps the volume and larger values inflate the skin.
+
+Add **Unified Solver → Rope** for a rope between two points: a chain of particles with stretch links and
+bending struts, optionally pinned at either end and with a weight at the end. A break force above 0 lets links snap
+when they are overloaded for about a time step (`LinksBroken` reports them); a rope's links break one per step.
+
+Both draw themselves with the lit URP shader `SolverMesh` (colour, texture, specular, shadows) straight from the
+solver's buffers. Under the hood they use `ClothInstance` and `RopeInstance`, which also work on a bare `SolverCore`.
+
+Tips:
+- **Substeps.** Constraints are solved with Gauss-Seidel over graph colours, so stiff cloth works at moderate substep
+  counts, but a stiff edge under a force F still stretches by about F h² / m per substep. Light cloth under large
+  loads needs more substeps (the sample's cloth uses 48).
+- **Damping.** `SolverSettings.damping` damps all velocities (1/s) and stands in for the internal friction of fabric;
+  it does not change resting shapes, unlike the damping in the cloth and rope settings.
+- **Resolution.** Particles cover the surface only if mesh edges are at most 2 × the particle radius.
+- **Keep scenes near the solver's origin**: float precision limits how still a resting cloth can be far away.
 
 ## Colliders
 

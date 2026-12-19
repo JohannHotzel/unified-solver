@@ -51,7 +51,9 @@ Shader "UnifiedSolver/ParticleSpheres"
             {
                 half3 n = normalize(i.normalWS);
                 Light light = GetMainLight(TransformWorldToShadowCoord(i.positionWS));
-                half shadow = light.shadowAttenuation * light.distanceAttenuation;
+                // Not light.distanceAttenuation: for the directional main light it is unity_LightData.z, a per-renderer
+                // value that procedural draws do not get (it reads 0 and would remove all direct light).
+                half shadow = light.shadowAttenuation;
                 half nDotL = saturate(dot(n, light.direction));
 
                 half3 viewDir = GetWorldSpaceNormalizeViewDir(i.positionWS);

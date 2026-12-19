@@ -17,6 +17,9 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/unified-solver/Samples/Scenes/03_Colliders.unity
     guid: 2a5907bc3f9444b49a2cbe49bdc76a7a
+  - enabled: 1
+    path: Assets/unified-solver/Samples/Scenes/04_ClothAndRopes.unity
+    guid: 7b366d1af1ed74163a97d2809bce9743
   m_configObjects:
     com.unity.input.settings.actions: {fileID: -944628639613478452, guid: 052faaac586de48259a63d0c4782560b, type: 3}
   m_UseUCBPForAssetBundles: 0

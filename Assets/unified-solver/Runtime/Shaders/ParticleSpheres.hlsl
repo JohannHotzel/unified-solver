@@ -19,6 +19,7 @@ CBUFFER_START(UnityPerMaterial)
 CBUFFER_END
 
 #define PHASE_GROUP_MASK 0x000fffff
+#define PHASE_HIDDEN (1 << 22)
 
 struct Attributes
 {
@@ -46,13 +47,16 @@ SphereVertex GetSphereVertex(Attributes input)
 {
     uint slot = _ActiveSlots[input.instanceID];
     float4 particle = _Positions[slot];
-    float3 positionSolver = particle.xyz + input.positionOS * _ParticleRadius;
+    int phase = _Phases[slot];
+    // Hidden particles collapse to a point: all their triangles are degenerate and produce no fragments.
+    float radius = (phase & PHASE_HIDDEN) != 0 ? 0.0 : _ParticleRadius;
+    float3 positionSolver = particle.xyz + input.positionOS * radius;
 
     SphereVertex v;
     v.positionWS = mul(_SolverToWorld, float4(positionSolver, 1.0)).xyz;
     v.normalWS = normalize(mul((float3x3)_SolverToWorld, input.normalOS));
 
-    half3 color = _ColorByGroup > 0.5 ? GroupColor(_Phases[slot]) * _BaseColor.rgb : _BaseColor.rgb;
+    half3 color = _ColorByGroup > 0.5 ? GroupColor(phase) * _BaseColor.rgb : _BaseColor.rgb;
     v.color = particle.w > 0.0 ? color : _KinematicColor.rgb;
     return v;
 }

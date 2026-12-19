@@ -17,7 +17,13 @@ namespace UnifiedSolver
         /// <summary>The particle takes part in the fluid density constraint.</summary>
         public const int Fluid = 1 << 21;
 
-        public const int FlagsMask = SelfCollide | Fluid;
+        /// <summary>
+        /// Not drawn by the <see cref="Rendering.ParticleRenderer"/>: for particles that an actor renders itself, such
+        /// as cloth and ropes. Does not change the simulation.
+        /// </summary>
+        public const int Hidden = 1 << 22;
+
+        public const int FlagsMask = SelfCollide | Fluid | Hidden;
 
         public static int Make(int group, int flags = 0)
         {
