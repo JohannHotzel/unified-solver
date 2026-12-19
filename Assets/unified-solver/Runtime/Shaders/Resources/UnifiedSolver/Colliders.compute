@@ -1,0 +1,148 @@
+// Contacts with kinematic collision shapes (Flex §9, PBF §8). Each particle tests every shape in turn and applies
+// the corrections immediately (Gauss-Seidel within the particle), so it never needs averaging. Shapes move during
+// the frame: the pose of a substep is interpolated between the pose at the start and at the end of the frame, and
+// friction acts on the motion relative to the surface point under the particle (Tutorial 5.4.4). Shapes push
+// particles but feel no force (one-way coupling).
+
+#pragma kernel CollideShapes
+
+#include "../../SolverCommon.hlsl"
+#include "../../ColliderShapes.hlsl"
+
+RWStructuredBuffer<float4> _Positions;    // xyz position, w inverse mass
+StructuredBuffer<float4> _PrevPositions;  // positions at the start of the substep
+StructuredBuffer<uint> _ActiveSlots;
+uint _ActiveCount;
+
+StructuredBuffer<GpuCollider> _Colliders;
+uint _ColliderCount;
+StructuredBuffer<SdfInfo> _SdfInfos;
+StructuredBuffer<float> _SdfValues;
+
+float _ParticleRadius;
+float _SubstepDt;
+float _MaxDepenetrationSpeed;
+float _ColliderT0;  // fraction of the frame at the start of the substep
+float _ColliderT1;  // fraction of the frame at the end of the substep
+
+float SdfValue(SdfInfo info, int3 cell)
+{
+    int3 res = info.resolution.xyz;
+    return _SdfValues[info.resolution.w + (cell.z * res.y + cell.y) * res.x + cell.x];
+}
+
+// Trilinear interpolation of the samples at boundsMin + index * cellSize. Outside the grid the distance to the
+// grid is added, which is enough to reject points that are far away.
+float SampleSdf(SdfInfo info, float3 p)
+{
+    float cellSize = info.boundsMin.w;
+    float3 g = (p - info.boundsMin.xyz) / cellSize;
+    float3 gClamped = clamp(g, 0.0, float3(info.resolution.xyz - 1));
+    int3 i = min(int3(floor(gClamped)), info.resolution.xyz - 2);
+    float3 f = gClamped - float3(i);
+
+    float c00 = lerp(SdfValue(info, i), SdfValue(info, i + int3(1, 0, 0)), f.x);
+    float c10 = lerp(SdfValue(info, i + int3(0, 1, 0)), SdfValue(info, i + int3(1, 1, 0)), f.x);
+    float c01 = lerp(SdfValue(info, i + int3(0, 0, 1)), SdfValue(info, i + int3(1, 0, 1)), f.x);
+    float c11 = lerp(SdfValue(info, i + int3(0, 1, 1)), SdfValue(info, i + int3(1, 1, 1)), f.x);
+    float value = lerp(lerp(c00, c10, f.y), lerp(c01, c11, f.y), f.z);
+    return value + length(g - gClamped) * cellSize;
+}
+
+float SdfDistance(SdfInfo info, float3 p, out float3 normal)
+{
+    float h = 0.5 * info.boundsMin.w;
+    float3 gradient = float3(
+        SampleSdf(info, p + float3(h, 0.0, 0.0)) - SampleSdf(info, p - float3(h, 0.0, 0.0)),
+        SampleSdf(info, p + float3(0.0, h, 0.0)) - SampleSdf(info, p - float3(0.0, h, 0.0)),
+        SampleSdf(info, p + float3(0.0, 0.0, h)) - SampleSdf(info, p - float3(0.0, 0.0, h)));
+    float len = length(gradient);
+    normal = len > 1e-12 ? gradient / len : float3(0.0, 1.0, 0.0);
+    return SampleSdf(info, p);
+}
+
+float ShapeDistance(GpuCollider c, float3 p, out float3 normal)
+{
+    int type = (int)c.startPosition.w;
+    float distance;
+    if (type == SHAPE_SPHERE)
+        distance = SphereDistance(p, c.size.x, normal);
+    else if (type == SHAPE_CAPSULE)
+        distance = CapsuleDistance(p, c.size.x, c.size.y, normal);
+    else if (type == SHAPE_BOX)
+        distance = BoxDistance(p, c.size.xyz, normal);
+    else if (type == SHAPE_PLANE)
+        distance = PlaneDistance(p, normal);
+    else
+    {
+        // SDF with a uniform scale in size.x.
+        float scale = c.size.x;
+        distance = SdfDistance(_SdfInfos[(int)c.endPosition.w], p / scale, normal) * scale;
+    }
+    return distance;
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void CollideShapes(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float4 x = _Positions[slot];
+    if (x.w <= 0.0)
+        return;
+
+    float3 xn = _PrevPositions[slot].xyz;
+    bool moved = false;
+
+    for (uint k = 0; k < _ColliderCount; k++)
+    {
+        GpuCollider c = _Colliders[k];
+        float3 p0, p1;
+        float4 q0, q1;
+        ColliderPose(c, _ColliderT0, p0, q0);
+        ColliderPose(c, _ColliderT1, p1, q1);
+
+        float3 local = InverseRotateVector(q1, x.xyz - p1);
+        // size.w bounds the shape around its origin; negative means unbounded (plane).
+        if (c.size.w >= 0.0 && dot(local, local) > (c.size.w + _ParticleRadius) * (c.size.w + _ParticleRadius))
+            continue;
+
+        float3 localNormal;
+        float separation = ShapeDistance(c, local, localNormal) - _ParticleRadius;
+        if (separation >= 0.0)
+            continue;
+
+        // Overlap that existed at the start of the substep may only be removed at _MaxDepenetrationSpeed
+        // (Small Steps Eq. 10), measured against the shape at the start of the substep.
+        float3 unusedNormal;
+        float initialSeparation = ShapeDistance(c, InverseRotateVector(q0, xn - p0), unusedNormal) - _ParticleRadius;
+        float allowedOverlap = max(-initialSeparation - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
+        float constraint = separation + allowedOverlap;
+        if (constraint >= 0.0)
+            continue;
+
+        float3 n = RotateVector(q1, localNormal);
+        x.xyz -= constraint * n;
+
+        // Friction (Flex Eq. 23-24) against the motion of the surface point under the particle during the substep.
+        // Shapes are solved after the particle contacts, so the substep start is a sufficient anchor (see
+        // FrictionAnchor in SolverCommon.hlsl).
+        float3 surfaceMotion = (p1 + RotateVector(q1, local)) - (p0 + RotateVector(q0, local));
+        float3 motion = (x.xyz - xn) - surfaceMotion;
+        float3 tangential = motion - dot(motion, n) * n;
+        float tangentialLength = length(tangential);
+        float depth = -constraint;
+        if (tangentialLength > 0.0)
+        {
+            x.xyz -= tangentialLength < c.friction.x * depth
+                ? tangential
+                : tangential * min(c.friction.y * depth / tangentialLength, 1.0);
+        }
+        moved = true;
+    }
+
+    if (moved)
+        _Positions[slot] = x;
+}

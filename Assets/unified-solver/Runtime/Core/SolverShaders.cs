@@ -15,6 +15,8 @@ namespace UnifiedSolver
         public const string ScanPath = "UnifiedSolver/Scan";
         public const string NeighborsPath = "UnifiedSolver/Neighbors";
         public const string ContactsPath = "UnifiedSolver/Contacts";
+        public const string CollidersPath = "UnifiedSolver/Colliders";
+        public const string SdfBakePath = "UnifiedSolver/SdfBake";
 
         public const int ThreadGroupSize = 64;
 
@@ -55,6 +57,12 @@ namespace UnifiedSolver
         public static readonly int DynamicFriction = Shader.PropertyToID("_DynamicFriction");
         public static readonly int StackUp = Shader.PropertyToID("_StackUp");
         public static readonly int StackMassScale = Shader.PropertyToID("_StackMassScale");
+        public static readonly int Colliders = Shader.PropertyToID("_Colliders");
+        public static readonly int ColliderCount = Shader.PropertyToID("_ColliderCount");
+        public static readonly int ColliderT0 = Shader.PropertyToID("_ColliderT0");
+        public static readonly int ColliderT1 = Shader.PropertyToID("_ColliderT1");
+        public static readonly int SdfInfos = Shader.PropertyToID("_SdfInfos");
+        public static readonly int SdfValues = Shader.PropertyToID("_SdfValues");
         public static readonly int Neighbors = Shader.PropertyToID("_Neighbors");
         public static readonly int NeighborCounts = Shader.PropertyToID("_NeighborCounts");
         public static readonly int DistanceConstraints = Shader.PropertyToID("_DistanceConstraints");

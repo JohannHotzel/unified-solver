@@ -1,0 +1,118 @@
+// Brute-force signed distance field of a triangle mesh. Every grid sample visits every triangle: the distance is
+// the minimum over the closest points on the triangles, the sign comes from the generalized winding number (the
+// sum of the solid angles of all triangles divided by 4 pi), which is robust for small holes and works for either
+// triangle orientation. Triangles are processed in chunks so a single dispatch stays short.
+
+#pragma kernel BakeChunk
+#pragma kernel Finalize
+
+StructuredBuffer<float4> _Vertices;   // xyz
+StructuredBuffer<int4> _Triangles;    // xyz vertex indices
+uint _TriangleStart;
+uint _TriangleEnd;
+
+float3 _BoundsMin;
+float _CellSize;
+int3 _Resolution;
+uint _SampleCount;
+
+RWStructuredBuffer<float> _DistanceSq;  // running minimum of the squared distance
+RWStructuredBuffer<float> _Winding;     // running sum of solid angles
+RWStructuredBuffer<float> _Values;      // signed distance
+
+// Real-Time Collision Detection (Ericson), 5.1.5, written with a single exit (the Metal translation warns about
+// early returns from functions with a value).
+float3 ClosestPointOnTriangle(float3 p, float3 a, float3 b, float3 c)
+{
+    float3 ab = b - a;
+    float3 ac = c - a;
+    float3 ap = p - a;
+    float d1 = dot(ab, ap);
+    float d2 = dot(ac, ap);
+    float3 bp = p - b;
+    float d3 = dot(ab, bp);
+    float d4 = dot(ac, bp);
+    float3 cp = p - c;
+    float d5 = dot(ab, cp);
+    float d6 = dot(ac, cp);
+    float va = d3 * d6 - d5 * d4;
+    float vb = d5 * d2 - d1 * d6;
+    float vc = d1 * d4 - d3 * d2;
+
+    float3 result;
+    if (d1 <= 0.0 && d2 <= 0.0)
+        result = a;
+    else if (d3 >= 0.0 && d4 <= d3)
+        result = b;
+    else if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0)
+        result = a + d1 / max(d1 - d3, 1e-30) * ab;
+    else if (d6 >= 0.0 && d5 <= d6)
+        result = c;
+    else if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0)
+        result = a + d2 / max(d2 - d6, 1e-30) * ac;
+    else if (va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0)
+        result = b + (d4 - d3) / max((d4 - d3) + (d5 - d6), 1e-30) * (c - b);
+    else
+    {
+        float denominator = 1.0 / max(va + vb + vc, 1e-30);
+        result = a + ab * (vb * denominator) + ac * (vc * denominator);
+    }
+    return result;
+}
+
+// Solid angle of a triangle seen from p (Van Oosterom and Strackee 1983).
+float SolidAngle(float3 p, float3 a, float3 b, float3 c)
+{
+    a -= p;
+    b -= p;
+    c -= p;
+    float la = length(a);
+    float lb = length(b);
+    float lc = length(c);
+    float numerator = dot(a, cross(b, c));
+    float denominator = la * lb * lc + dot(a, b) * lc + dot(a, c) * lb + dot(b, c) * la;
+    return 2.0 * atan2(numerator, denominator);
+}
+
+float3 SamplePosition(uint index)
+{
+    uint x = index % (uint)_Resolution.x;
+    uint y = (index / (uint)_Resolution.x) % (uint)_Resolution.y;
+    uint z = index / ((uint)_Resolution.x * (uint)_Resolution.y);
+    return _BoundsMin + _CellSize * float3(x, y, z);
+}
+
+[numthreads(64, 1, 1)]
+void BakeChunk(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _SampleCount)
+        return;
+
+    float3 p = SamplePosition(id.x);
+    float best = _DistanceSq[id.x];
+    float winding = _Winding[id.x];
+    for (uint t = _TriangleStart; t < _TriangleEnd; t++)
+    {
+        int4 tri = _Triangles[t];
+        float3 a = _Vertices[tri.x].xyz;
+        float3 b = _Vertices[tri.y].xyz;
+        float3 c = _Vertices[tri.z].xyz;
+        float3 d = p - ClosestPointOnTriangle(p, a, b, c);
+        best = min(best, dot(d, d));
+        winding += SolidAngle(p, a, b, c);
+    }
+    _DistanceSq[id.x] = best;
+    _Winding[id.x] = winding;
+}
+
+[numthreads(64, 1, 1)]
+void Finalize(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _SampleCount)
+        return;
+
+    // The winding number is about 1 inside a closed mesh and 0 outside.
+    bool inside = abs(_Winding[id.x]) > 2.0 * 3.14159265;
+    float distance = sqrt(_DistanceSq[id.x]);
+    _Values[id.x] = inside ? -distance : distance;
+}

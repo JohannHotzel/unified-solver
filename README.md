@@ -22,6 +22,8 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
    - `01_Chains`: chains with different compliance, a driven anchor and a loose rope. R rebuilds.
    - `02_SandCastle`: a castle of self-colliding particles that keeps its shape through friction (Flex Fig. 11).
      F toggles friction, R rebuilds.
+   - `03_Colliders`: sand in a rotating drum of box colliders, and sand poured onto a mesh collider (the bunny as a
+     signed distance field). F toggles friction, Space starts and stops the drum, R rebuilds.
 3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
    `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
 
@@ -45,6 +47,14 @@ A new core starts empty, so re-create particles in `Solver.CoreCreated` (see `Ch
 Particles collide when their groups differ, or when both have the self-collide flag
 (`ParticlePhase.Make(group, ParticlePhase.SelfCollide)`). Contacts use one particle radius per solver
 (`SolverSettings.particleRadius`) and the friction coefficients in `SolverSettings`.
+
+## Colliders
+
+Add **Unified Solver → Solver Collider** to a GameObject with a Sphere, Box or Capsule collider, or set its source
+to an infinite plane (normal = transform up) or to a signed distance field. Bake the field from a mesh with
+**Assets → Unified Solver → Bake SDF** (select a mesh or model; the mesh must be readable). Colliders are kinematic:
+move their transforms freely, and the motion carries particles along through friction. They push particles but get
+no force back. Without components, pass `SolverColliderShape` values to `SolverCore.SetColliders` every frame.
 
 ## Project layout
 

@@ -134,14 +134,60 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 - A neighbour is accepted only from the grid cell it lies in, so cells that share a hash bucket list no pair twice.
 - The order inside a hash bucket depends on GPU atomics, so runs are not bit-for-bit reproducible.
 
-### Phase 3: Kinematic colliders
+### Phase 3: Kinematic colliders ✅
 
-- Sphere, capsule, box and plane; then convex hull and triangle mesh / SDF as a 3D texture (Flex §9, PBF §8)
-- Friction against shapes (Tutorial 5.4.4); moving colliders whose velocity feeds into friction
-- Colliders are one-way: they push particles but get no force back. Two-way coupling with Unity rigidbodies is
+- [x] Sphere, capsule, box and plane, evaluated analytically in the shape's frame
+- [x] Triangle meshes as signed distance fields (PBF §8, Flex §9): `SdfBaker` computes exact distances to the
+  triangles on the GPU with the sign from the generalized winding number; `SolverSdf` assets, editor menu
+  **Assets → Unified Solver → Bake SDF**
+- [ ] Convex hulls (deferred, see notes)
+- [x] Friction against shapes (Flex Eq. 23–24, Tutorial 5.4.4); moving and rotating shapes carry particles through
+  the motion of the surface point under the particle
+- [x] `SolverColliderShape` + `SolverCore.SetColliders` for code, `SolverCollider` component for scenes (Sphere, Box
+  and Capsule colliders, plane, SDF)
+- [x] Colliders are one-way: they push particles but get no force back. Two-way coupling with Unity rigidbodies is
   deferred to phase 9.
+- [x] Sample scene `Samples/Scenes/03_Colliders.unity`: rotating drum and sand poured onto the SDF bunny
+  (F toggles friction, Space starts and stops the drum, R rebuilds)
 
 **Acceptance:** granular material in a rotating drum.
+- [x] `DrumTests` (bounds fixed before the first run): 938 particles in a drum of 48 boxes plus two end caps,
+  R = 1.2 m, depth 0.8 m, ω = 0.75 rad/s (Froude number 0.07, rolling regime), 16 substeps, averaged over the
+  fifth to ninth second of rotation. With friction the bed tilts by 44.0° and its centre of mass sits 43.9° towards
+  the rising side (bounds ≥ 15° and ≥ 10°); without any friction both stay at 1.1° and 1.0° (bound ≤ 3°). Nothing
+  escapes, no NaN, fastest particle 2.0 m/s (bound ωR + √(4gR) = 7.8 m/s).
+- [x] Shape tests: particles overlapping a rotated sphere, capsule, box or plane are pushed to the surface plus r
+  within 10⁻⁴ m in one substep, particles clear of the shape do not move. The baked unit cube matches the analytic
+  box distance to 3·10⁻⁸ at every sample. The baked cube as a collider leaves particles exactly at r on its faces
+  (bound 10⁻³ m) and at least 0.038 m (bound r − cell/2 = 0.019 m) near edges and corners. A particle on a box that
+  starts moving at 1 m/s slips 0.1264 m before it sticks (discrete prediction 0.1264 m, continuous 0.1274 m, bound
+  2 %) and then moves at 1.0000 m/s; without friction it stays in place.
+- [x] Play mode: 3000 particles poured onto the bunny; none inside it (closest 0.0499 m for r = 0.05 m), none below
+  the ground, no NaN.
+
+**Notes:**
+- **Shapes are solved after the particle contacts and before the ground**, Gauss-Seidel over all shapes per
+  particle, so a particle pressed against a wall ends each substep outside it. Overlap that existed at the start of
+  a substep is removed at most at `maxDepenetrationSpeed`, as for the ground.
+- **Moving shapes.** `SetColliders` takes the pose at the end of the frame; the previous pose is remembered by id
+  and the substeps interpolate linearly (position) and with nlerp (rotation). A new id starts at rest. Friction acts
+  on the particle's motion relative to the surface point under it, which is what lets the drum lift the sand. When
+  the solver drops steps, a shape still covers its whole frame motion in the steps that run, so it moves faster
+  than the particles see; the sample drives the drum with simulated time for that reason.
+- **The drum angle is at the upper end of real drums** (30–40° for dry sand). Particles cannot roll (no rotational
+  degree of freedom, like infinite rolling resistance) and the friction of the end caps, 8 diameters apart, adds to
+  it: with frictionless caps the same drum tilts 35.9°, with twice the depth 40.5°.
+- **SDF in a structured buffer, not a 3D texture.** All fields share one buffer (offset per field), trilinear
+  interpolation is done in the shader at full float precision (texture filtering weights have only about 8 bits),
+  and no texture array of mixed sizes is needed. The normal is the central-difference gradient with half a cell
+  step. One projection along the gradient resolves shallow overlap; a particle deep inside, on the medial axis,
+  would need several. Per substep a particle moves far less than a cell, so this does not occur in practice.
+- **SDF bake** is brute force on the GPU (every sample against every triangle, 1024 triangles per dispatch): the
+  bunny (30 338 triangles, 73×73×59 samples) takes 0.7 s. The winding number makes the sign robust for small holes.
+- **Convex hulls deferred.** Boxes, capsules and SDFs cover the samples and the planned acceptance tests; a convex
+  hull is an SDF special case and can follow when a scene needs many cheap convex shapes.
+- `SolverCollider` reads Unity's Sphere, Box and Capsule colliders (with scale); for a mesh, bake an SDF. A
+  non-uniform scale on a sphere, capsule or SDF uses the largest axis.
 
 ### Phase 4: Ropes and cloth
 
@@ -244,6 +290,7 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
   Missed contacts are resolved at the depenetration speed in the next step.
 - **Jacobi stacks** are soft at low substep counts: support travels one particle per substep (Flex §5.2). Tall
   piles need more substeps or stack mass scaling.
+- **Particles do not rotate**, so granular piles and drums behave like grains with high rolling resistance.
 
 ## Project layout
 
@@ -254,7 +301,7 @@ Assets/unified-solver/
   Papers/       reference papers
   Runtime/      solver library (UnifiedSolver.Runtime)
     Core/         solver, core, settings, clock, profiling, GPU prefix sum
-    Collision/    neighbour grid
+    Collision/    neighbour grid, collider shapes, SDF asset and baker
     Particles/    particle state, phase, slot allocator
     Constraints/  constraint types and their GPU storage
     Rendering/    particle renderer

@@ -19,6 +19,7 @@ namespace UnifiedSolver
         bool autoSimulate = true;
 
         bool stepRequested;
+        SolverColliderShape[] shapes = new SolverColliderShape[16];
 
         public SolverSettings Settings => settings;
 
@@ -67,6 +68,8 @@ namespace UnifiedSolver
             if (Core == null || !autoSimulate)
                 return;
 
+            PushColliders();
+
             if (stepRequested)
             {
                 stepRequested = false;
@@ -77,6 +80,22 @@ namespace UnifiedSolver
                 // While paused, Simulate(0) still uploads particle and constraint changes so they show up.
                 Core.Simulate(Paused ? 0f : Time.deltaTime);
             }
+        }
+
+        // Hands the current pose of every enabled SolverCollider to the core, in the space of this transform.
+        void PushColliders()
+        {
+            var active = SolverCollider.Active;
+            if (shapes.Length < active.Count)
+                shapes = new SolverColliderShape[Mathf.NextPowerOfTwo(active.Count)];
+
+            int count = 0;
+            foreach (SolverCollider c in active)
+            {
+                if (c.TryGetShape(transform, out SolverColliderShape shape))
+                    shapes[count++] = shape;
+            }
+            Core.SetColliders(shapes.AsSpan(0, count));
         }
 
         void OnValidate() => settings?.Validate();
