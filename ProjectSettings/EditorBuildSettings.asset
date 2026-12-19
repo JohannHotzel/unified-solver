@@ -8,6 +8,9 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/unified-solver/Samples/Scenes/00_Empty.unity
     guid: c3e3fff979cea40fe970eb138e893f74
+  - enabled: 1
+    path: Assets/unified-solver/Samples/Scenes/01_Chains.unity
+    guid: d48a60c468bff459d9c498427d4f43cf
   m_configObjects:
     com.unity.input.settings.actions: {fileID: -944628639613478452, guid: 052faaac586de48259a63d0c4782560b, type: 3}
   m_UseUCBPForAssetBundles: 0

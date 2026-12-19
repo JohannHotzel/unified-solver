@@ -1,0 +1,160 @@
+// Per-particle kernels of a substep (Small Steps Alg. 1): predict, apply averaged constraint deltas, collide with
+// the ground plane and derive velocities. All kernels except WriteParticles run over the active slot list.
+
+#pragma kernel WriteParticles
+#pragma kernel Predict
+#pragma kernel ApplyDeltas
+#pragma kernel CollideGround
+#pragma kernel UpdateVelocities
+
+#include "../../SolverCommon.hlsl"
+
+RWStructuredBuffer<float4> _Positions;      // xyz position in solver space, w inverse mass
+RWStructuredBuffer<float4> _PrevPositions;  // positions at the start of the substep (x_n)
+RWStructuredBuffer<float4> _Predicted;      // predicted positions x~ of the substep, see UpdateVelocities
+RWStructuredBuffer<float4> _Velocities;     // xyz velocity, w unused
+RWStructuredBuffer<int> _Phases;
+RWStructuredBuffer<int> _Deltas;            // DELTA_STRIDE ints per particle
+
+StructuredBuffer<uint> _ActiveSlots;
+uint _ActiveCount;
+
+StructuredBuffer<uint> _WriteSlots;
+StructuredBuffer<ParticleState> _WriteStates;
+uint _WriteCount;
+
+float _SubstepDt;
+float3 _Gravity;
+float _Relaxation;
+float _ParticleRadius;
+float4 _GroundPlane;            // xyz unit normal, w offset: signed distance = dot(n, x) + w
+float _MaxDepenetrationSpeed;
+
+void ClearDeltas(uint slot)
+{
+    uint base = slot * DELTA_STRIDE;
+    _Deltas[base + 0] = 0;
+    _Deltas[base + 1] = 0;
+    _Deltas[base + 2] = 0;
+    _Deltas[base + 3] = 0;
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void WriteParticles(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _WriteCount)
+        return;
+
+    uint slot = _WriteSlots[id.x];
+    ParticleState state = _WriteStates[id.x];
+    float4 x = float4(state.position, state.inverseMass);
+    _Positions[slot] = x;
+    _PrevPositions[slot] = x;
+    _Velocities[slot] = float4(state.velocity, 0.0);
+    _Phases[slot] = state.phase;
+    ClearDeltas(slot);
+}
+
+// x_n <- x, v~ <- v + dt g (dynamic particles only), x~ <- x_n + dt v~. Kinematic particles (w = 0) keep moving
+// with their velocity but feel no gravity. v~ stays in _Velocities and x~ is also kept in _Predicted, because
+// UpdateVelocities needs both bit for bit.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void Predict(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float4 x = _Positions[slot];
+    float3 v = _Velocities[slot].xyz;
+
+    _PrevPositions[slot] = x;
+    if (x.w > 0.0)
+        v += _Gravity * _SubstepDt;
+    x.xyz += v * _SubstepDt;
+
+    _Positions[slot] = x;
+    _Predicted[slot] = x;
+    _Velocities[slot] = float4(v, 0.0);
+}
+
+// Jacobi update with constraint averaging and successive over-relaxation (Flex Eq. 12-13):
+// x_i <- x_i + omega / n_i * sum_j dx_ij. Also clears the accumulator for the next constraint group.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void ApplyDeltas(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    uint base = slot * DELTA_STRIDE;
+    int count = _Deltas[base + 3];
+    if (count <= 0)
+        return;
+
+    int3 delta = int3(_Deltas[base + 0], _Deltas[base + 1], _Deltas[base + 2]);
+    float4 x = _Positions[slot];
+    x.xyz += DecodeDelta(delta) * (_Relaxation / count);
+    _Positions[slot] = x;
+    ClearDeltas(slot);
+}
+
+// Ground plane contact C(x) = n.x + d - r >= 0, solved per particle with zero compliance. Overlap that already
+// existed at the start of the substep may only be removed at _MaxDepenetrationSpeed (Small Steps Eq. 10), which
+// avoids explosive separation when the substep is small.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void CollideGround(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float4 x = _Positions[slot];
+    if (x.w <= 0.0)
+        return;
+
+    float3 n = _GroundPlane.xyz;
+    float separation = dot(n, x.xyz) + _GroundPlane.w - _ParticleRadius;
+    if (separation >= 0.0)
+        return;
+
+    float initialOverlap = max(-(dot(n, _PrevPositions[slot].xyz) + _GroundPlane.w - _ParticleRadius), 0.0);
+    float allowedOverlap = max(initialOverlap - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
+    float c = separation + allowedOverlap;
+    if (c < 0.0)
+    {
+        x.xyz -= c * n;
+        _Positions[slot] = x;
+    }
+}
+
+// Velocity update, Small Steps Alg. 1 line 11: v <- (x - x_n) / dt.
+//
+// The same quantity is evaluated in a different order. The motion of a substep is the prediction plus the
+// constraint corrections:
+//     x - x_n = (x~ - x_n) + (x - x~) = dt v~ + (x - x~)
+//     =>  v = v~ + (x - x~) / dt
+// with v~ the velocity after gravity and x~ the predicted position, both stored by Predict.
+//
+// Why: float32 positions are quantised to steps that grow with the distance from the origin (about 1e-6 m at
+// 10 m). Storing x~ = x_n + dt v~ rounds it to that step, and (x - x_n) / dt turns the rounding error into a
+// velocity error amplified by 1 / dt (1200x for 20 substeps of 1/60 s). That velocity feeds the next prediction,
+// so the error is integrated again in every following substep, and since consecutive substeps round the same way
+// it does not average out. A free fall from 10 m with 20 substeps was off by 2.4 cm after 0.5 s; with this form it
+// is off by 3.5e-6 m. More substeps made the old form worse, because dt gets smaller.
+//
+// Here an unconstrained particle has x == x~ bit for bit, so the correction is exactly zero and its velocity is
+// never touched by position rounding. Constraint corrections are still a difference of two large numbers divided
+// by dt, so particles corrected far from the origin keep some noise: simulate near the origin of the solver space
+// (Small Steps §7).
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void UpdateVelocities(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float3 correction = _Positions[slot].xyz - _Predicted[slot].xyz;
+    float3 v = _Velocities[slot].xyz + correction / _SubstepDt;
+    _Velocities[slot] = float4(v, 0.0);
+}

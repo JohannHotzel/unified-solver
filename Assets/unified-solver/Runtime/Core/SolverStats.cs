@@ -15,7 +15,7 @@ namespace UnifiedSolver
         /// <summary>Simulated time in seconds.</summary>
         public double SimulatedTime;
 
-        /// <summary>CPU time for recording and submitting the last frame's steps.</summary>
+        /// <summary>CPU time for recording and submitting the most recent frame that uploaded data or ran steps.</summary>
         public float CpuMilliseconds;
 
         /// <summary>

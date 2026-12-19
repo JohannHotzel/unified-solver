@@ -1,10 +1,11 @@
+using System;
 using UnityEngine;
 
 namespace UnifiedSolver
 {
     /// <summary>
     /// Scene entry point of the unified solver. Owns a <see cref="SolverCore"/> while enabled and advances it
-    /// with <see cref="Time.deltaTime"/> every frame.
+    /// with <see cref="Time.deltaTime"/> every frame. Particles live in the space of this transform.
     /// </summary>
     [DisallowMultipleComponent]
     [AddComponentMenu("Unified Solver/Solver")]
@@ -23,6 +24,12 @@ namespace UnifiedSolver
 
         /// <summary>The running solver, or null while the component is disabled.</summary>
         public SolverCore Core { get; private set; }
+
+        /// <summary>
+        /// Raised after a new <see cref="Core"/> was created. A core starts empty, so anything that owns particles
+        /// re-creates them here.
+        /// </summary>
+        public event Action<SolverCore> CoreCreated;
 
         public bool AutoSimulate
         {
@@ -46,6 +53,7 @@ namespace UnifiedSolver
             }
 
             Core = new SolverCore(settings);
+            CoreCreated?.Invoke(Core);
         }
 
         void OnDisable()
@@ -64,9 +72,10 @@ namespace UnifiedSolver
                 stepRequested = false;
                 Core.Step();
             }
-            else if (!Paused)
+            else
             {
-                Core.Simulate(Time.deltaTime);
+                // While paused, Simulate(0) still uploads particle and constraint changes so they show up.
+                Core.Simulate(Paused ? 0f : Time.deltaTime);
             }
         }
 

@@ -26,14 +26,41 @@ namespace UnifiedSolver.Tests
         }
 
         [Test]
+        public void Validate_ClampsParticleAndCollisionValues()
+        {
+            var settings = new SolverSettings
+            {
+                maxParticles = 0,
+                particleRadius = 100f,
+                maxDepenetrationSpeed = -1f,
+            };
+
+            settings.Validate();
+
+            Assert.That(settings.maxParticles, Is.EqualTo(1));
+            Assert.That(settings.particleRadius, Is.EqualTo(SolverSettings.MaxParticleRadius));
+            Assert.That(settings.maxDepenetrationSpeed, Is.EqualTo(0f));
+        }
+
+        [Test]
         public void Validate_ReplacesNaNWithDefaults()
         {
-            var settings = new SolverSettings { timeStep = float.NaN, relaxation = float.NaN };
+            var settings = new SolverSettings
+            {
+                timeStep = float.NaN,
+                relaxation = float.NaN,
+                particleRadius = float.NaN,
+                gravity = new UnityEngine.Vector3(0f, float.PositiveInfinity, 0f),
+                maxDepenetrationSpeed = float.NaN,
+            };
 
             settings.Validate();
 
             Assert.That(settings.timeStep, Is.EqualTo(1f / 60f));
             Assert.That(settings.relaxation, Is.EqualTo(1f));
+            Assert.That(settings.particleRadius, Is.EqualTo(0.05f));
+            Assert.That(settings.gravity, Is.EqualTo(new UnityEngine.Vector3(0f, -9.81f, 0f)));
+            Assert.That(settings.maxDepenetrationSpeed, Is.EqualTo(10f));
         }
 
         [Test]

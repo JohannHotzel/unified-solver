@@ -1,6 +1,6 @@
 ﻿<Solution>
+  <Project Path="UnifiedSolver.Runtime.csproj" />
   <Project Path="UnifiedSolver.Tests.EditMode.csproj" />
   <Project Path="UnifiedSolver.Samples.csproj" />
-  <Project Path="UnifiedSolver.Runtime.csproj" />
   <Project Path="UnifiedSolver.Editor.csproj" />
 </Solution>

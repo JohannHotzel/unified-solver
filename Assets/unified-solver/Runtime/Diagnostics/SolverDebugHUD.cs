@@ -46,6 +46,8 @@ namespace UnifiedSolver.Diagnostics
             if (solver.Core is { } core)
             {
                 SolverStats stats = core.Stats;
+                Row("Particles", $"{core.ParticleCount} / {core.ParticleCapacity}");
+                Row("Constraints", $"{core.DistanceConstraintCount} distance");
                 Row("Steps/frame", $"{stats.StepsLastFrame}  (dropped {stats.DroppedSteps})");
                 Row("Sim time", $"{stats.SimulatedTime:F2} s");
                 Row("CPU", $"{stats.CpuMilliseconds:F3} ms");

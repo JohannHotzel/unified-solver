@@ -58,22 +58,36 @@ These decisions apply to every phase.
 **Note:** the HUD's GPU time needs `SystemInfo.supportsGpuRecorder`. On macOS (Metal) it is false
 and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture in Xcode.
 
-### Phase 1: Solver core
+### Phase 1: Solver core ✅
 
-- Particle buffers (x, v, inverse mass, phase, previous position); predict → solve → update velocity per substep
-- Distance constraint with XPBD compliance and damping (XPBD Eq. 18, 26)
-- Attachments through inverse mass 0 (PBD §3.6)
-- Ground plane as the first collider; limit the separation speed of overlapping particles (SmallSteps Eq. 10)
-- Instanced sphere rendering straight from the particle buffer
-- Simulate in solver-local space near the origin (float32 limits, SmallSteps §7)
+- [x] Particle buffers (x, v, inverse mass, phase, previous position); predict → solve → update velocity per substep
+- [x] Distance constraint with XPBD compliance and damping (XPBD Eq. 18, 26)
+- [x] Attachments through inverse mass 0 (PBD §3.6)
+- [x] Ground plane as the first collider; limit the separation speed of overlapping particles (SmallSteps Eq. 10)
+- [x] Instanced sphere rendering straight from the particle buffer
+- [x] Simulate in solver-local space near the origin (float32 limits, SmallSteps §7)
+- [x] Dynamic particle allocation (fixed-capacity pool, stable slots, active slot list)
+- [x] Sample scene `Samples/Scenes/01_Chains.unity`
 
 **Acceptance (automated tests):**
-- Harmonic oscillator matches the analytic solution (XPBD Fig. 2)
-- Hanging chain: substeps vs. iterations (SmallSteps Fig. 3)
+- [x] Harmonic oscillator (XPBD Fig. 2): matches the implicit Euler reference to < 2·10⁻⁴, independent of the
+  iteration count; the error against the analytic solution drops from 0.47 to 0.28 to 0.09 with 4, 16 and 64 substeps
+- [x] Hanging chain (SmallSteps Fig. 3): n substeps stretch the chain n times less than n iterations
+  (ratio 10.0 for n = 10, 19.7 for n = 20)
+
+**Notes:**
+- Velocities are updated as v = ṽ + (x − x̃)/Δt instead of (x − xₙ)/Δt. Both are equal in exact arithmetic, but the
+  second form loses float32 precision away from the origin and the error compounds every substep. A free fall
+  starting at 10 m with 20 substeps is off by 2.4 cm after 0.5 s with the old form (float32 emulation, which
+  matched the GPU bit for bit at 4 substeps) and by 3.5 µm with the new one (measured on the GPU).
+- Distance constraint deltas are accumulated in 2²⁴ fixed point per metre (resolution 6·10⁻⁸ m).
+- With constraint averaging, the stored λ is larger than the impulse actually applied to particles with several
+  constraints. Force estimates (SmallSteps Fig. 4) and tearing in phase 4 must account for this.
 
 ### Phase 2: Neighbour search, particle contacts, friction → granular materials
 
-- Sorted hash grid (counting sort, cell start/end), particle reordering, neighbour lists with margin
+- Sorted hash grid (Flex §9): unbounded domain, integer cell coordinates hashed into a fixed-size table sized by
+  the particle capacity; counting sort, cell start/end, particle reordering, neighbour lists with margin
 - Contact constraint `|x_ij| − r ≥ 0` (Flex Eq. 22) with phase filtering
 - Position-based static and kinetic friction (Flex Eq. 23–25)
 
@@ -83,7 +97,8 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 
 - Sphere, capsule, box and plane; then convex hull and triangle mesh / SDF as a 3D texture (Flex §9, PBF §8)
 - Friction against shapes (Tutorial 5.4.4); moving colliders whose velocity feeds into friction
-- Optional: two-way coupling with Unity rigidbodies via the impulse mΔx/Δt (PBD §4.2)
+- Colliders are one-way: they push particles but get no force back. Two-way coupling with Unity rigidbodies is
+  deferred to phase 9.
 
 **Acceptance:** granular material in a rotating drum.
 
@@ -164,6 +179,7 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 - Tetrahedral FEM / strain based dynamics (Tutorial 5.8)
 - Cosserat rods for torsion (Tutorial 5.8.3)
 - Graph coloring instead of atomics where it pays off (Tutorial 6.1)
+- Two-way coupling with Unity rigidbodies via the impulse mΔx/Δt (PBD §4.2), deferred from phase 3
 
 **Acceptance (showcase):** bunnies parachute into a pool of water (Flex Fig. 1).
 
@@ -191,12 +207,15 @@ Folders appear once they have content.
 Assets/unified-solver/
   Papers/       reference papers
   Runtime/      solver library (UnifiedSolver.Runtime)
-    Core/         solver, settings, clock, profiling
+    Core/         solver, core, settings, clock, profiling
+    Particles/    particle state, phase, slot allocator
+    Constraints/  constraint types and their GPU storage
+    Rendering/    particle renderer
+    Shaders/      HLSL includes; Resources/UnifiedSolver/ holds the shaders loaded at runtime
     Diagnostics/  debug HUD
   Editor/       editor tooling (UnifiedSolver.EditorTools)
-  Samples/      sample scenes, models, materials, camera controller (UnifiedSolver.Samples)
+  Samples/      sample scenes, scripts, models, materials (UnifiedSolver.Samples)
   Tests/        EditMode tests (UnifiedSolver.Tests.EditMode)
 ```
 
-Planned for later phases: `Runtime/Collision`, `Runtime/Constraints`, `Runtime/Actors`, `Runtime/Assets`,
-`Runtime/Rendering`, `Runtime/Shaders`.
+Planned for later phases: `Runtime/Collision`, `Runtime/Actors`, `Runtime/Assets`.

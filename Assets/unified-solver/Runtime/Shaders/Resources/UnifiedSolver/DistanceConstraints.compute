@@ -1,0 +1,74 @@
+// XPBD distance constraints, one thread per constraint. Position deltas are scattered to both particles with
+// fixed-point atomics and applied afterwards by ApplyDeltas (Jacobi with averaging, Flex Eq. 12-13).
+
+#pragma kernel SolveDistanceConstraints
+
+#include "../../SolverCommon.hlsl"
+
+StructuredBuffer<DistanceConstraint> _DistanceConstraints;
+RWStructuredBuffer<float> _DistanceLambdas;
+uint _ConstraintCount;
+
+StructuredBuffer<float4> _Positions;      // xyz position, w inverse mass
+StructuredBuffer<float4> _PrevPositions;  // positions at the start of the substep (x_n)
+RWStructuredBuffer<int> _Deltas;
+
+float _SubstepDt;
+int _FirstIteration;
+
+void AddDelta(uint slot, float3 delta)
+{
+    int3 encoded = EncodeDelta(delta);
+    uint base = slot * DELTA_STRIDE;
+    InterlockedAdd(_Deltas[base + 0], encoded.x);
+    InterlockedAdd(_Deltas[base + 1], encoded.y);
+    InterlockedAdd(_Deltas[base + 2], encoded.z);
+    InterlockedAdd(_Deltas[base + 3], 1);
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void SolveDistanceConstraints(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ConstraintCount)
+        return;
+
+    DistanceConstraint c = _DistanceConstraints[id.x];
+    if (c.particleA < 0)
+        return;
+
+    // The multiplier starts at zero in every substep (XPBD Alg. 1, line 4).
+    float lambda = _FirstIteration != 0 ? 0.0 : _DistanceLambdas[id.x];
+
+    float4 a = _Positions[c.particleA];
+    float4 b = _Positions[c.particleB];
+    float wSum = a.w + b.w;
+    float3 d = b.xyz - a.xyz;
+    float len = length(d);
+    if (wSum <= 0.0 || len < 1e-9)
+    {
+        _DistanceLambdas[id.x] = lambda;
+        return;
+    }
+
+    // C(x) = |b - a| - l, grad_b C = n, grad_a C = -n.
+    float3 n = d / len;
+    float constraint = len - c.restLength;
+
+    // alpha~ = alpha / dt^2, gamma = alpha~ beta~ / dt with beta~ = dt^2 beta (XPBD Eq. 26).
+    float alphaTilde = c.compliance / (_SubstepDt * _SubstepDt);
+    float gamma = c.compliance * c.damping / _SubstepDt;
+
+    // grad C (x - x_n): relative motion along the constraint since the start of the substep.
+    float3 motionA = a.xyz - _PrevPositions[c.particleA].xyz;
+    float3 motionB = b.xyz - _PrevPositions[c.particleB].xyz;
+    float relativeMotion = dot(n, motionB - motionA);
+
+    // XPBD Eq. 26 (Eq. 18 for gamma = 0).
+    float dLambda = (-constraint - alphaTilde * lambda - gamma * relativeMotion)
+        / ((1.0 + gamma) * wSum + alphaTilde);
+    _DistanceLambdas[id.x] = lambda + dLambda;
+
+    // XPBD Eq. 17: dx = M^-1 grad C^T dLambda.
+    AddDelta(c.particleA, -a.w * dLambda * n);
+    AddDelta(c.particleB, b.w * dLambda * n);
+}

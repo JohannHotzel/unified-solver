@@ -18,9 +18,26 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
 ## Getting started
 
 1. Clone the repository and open it as a Unity project.
-2. Open `Assets/unified-solver/Samples/Scenes/00_Empty.unity` and press Play.
-3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**.
-   Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
+2. Open `Assets/unified-solver/Samples/Scenes/01_Chains.unity` and press Play. R rebuilds the chains.
+3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
+   `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
+
+Particles live in the space of the solver's transform. Until actor components exist (phase 4), particles and
+constraints are created through `Solver.Core`:
+
+```csharp
+SolverCore core = solver.Core;
+var slots = new int[2];
+core.TryAllocateParticles(slots);
+core.WriteParticles(slots, new[]
+{
+    new ParticleState(new Vector3(0f, 2f, 0f), inverseMass: 0f), // kinematic anchor
+    new ParticleState(new Vector3(1f, 2f, 0f), inverseMass: 1f),
+});
+core.AddDistanceConstraint(new DistanceConstraint(slots[0], slots[1], restLength: 1f, compliance: 1e-4f));
+```
+
+A new core starts empty, so re-create particles in `Solver.CoreCreated` (see `ChainsSample`).
 
 ## Project layout
 
