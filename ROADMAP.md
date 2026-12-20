@@ -47,6 +47,18 @@ These decisions apply to every phase.
    (`AsyncGPUReadback`).
 10. **Metal compatible.** No float atomics, no 64-bit atomics, wave intrinsics only as an optional fast path.
 
+## Open follow-ups
+
+Small open items from earlier phases. They do not block the next phase. Each one gets its own small work package,
+and the bounds stay unchanged.
+
+- **Buoyancy test (phase 6)** fails in about half of the runs: fluid particles trapped under the heavy ball hold it
+  about 7 cm above the ground. Accepted in the phase 6 review (2026-12-20) as a small open item. Possible fixes: a
+  squeeze-out of fluid between solids, or rest overlap for bodies.
+- **Pile test (phase 5)** fails: rings in a pile of 1000 interpenetrate and do not come to rest at 8 × 1. Possible
+  fixes: more iterations for piles, rest overlap, or a better body response.
+- Rest overlap is named for both, so one work package may fix both.
+
 ## Phases
 
 ### Phase 0: Blank slate and project skeleton ✅
@@ -747,7 +759,8 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
     stream. The emitter was fixed (see notes), and the bounds are unchanged.
 
 **Open points:**
-- **The buoyancy test fails intermittently** (see above): fluid trapped under a heavy body can carry it.
+- **The buoyancy test fails intermittently** (see above): fluid trapped under a heavy body can carry it. Accepted
+  in review as a small open item, see [Open follow-ups](#open-follow-ups).
 - **Results vary in the last bits from run to run** (atomics in the neighbour grid), so chaotic scenes such as
   sinking bodies do not repeat exactly.
 - **Rendering:** fluid is drawn as spheres. A layer thinner than a particle (the balloon's 58 l spread over the
