@@ -1,0 +1,531 @@
+// Fluids: position based fluids (PBF, Macklin & Müller 2013) as one more constraint group of the unified solver
+// (Flex §7), with the surface tension and adhesion of Akinci et al. 2013.
+//
+// Every fluid particle carries a density constraint C_i = rho_i / rho_0 - 1 (PBF Eq. 1), clamped to be unilateral:
+// it only pushes particles apart (Flex Eq. 26). Densities count particles (mass 1): rho_i = sum_j c_j W(x_i - x_j)
+// with c = 1 for fluid and c = s for solid neighbours (Flex Eq. 27), against the rest density rho_0 of a cubic
+// lattice of spacing 2r (FluidKernels.RestDensity). Masses enter through the inverse masses of the update (mass
+// weighted PBD, Flex Eq. 4-5 and §7.1.1): a constraint moves each particle k by w_k grad_k C lambda with
+// lambda = -C / (sum_k w_k |grad_k C|^2 + epsilon) (PBF Eq. 9-11). Particles of different masses therefore sink or
+// float in each other (buoyancy, Rayleigh-Taylor), and solid particles, which have no density constraint of their
+// own, are pushed by those of their fluid neighbours (two-way coupling).
+//
+// Collision shapes and the ground plane count in the density as well, as solid half-spaces sampled like the fluid
+// (BoundaryDensity, also weighted with s). Without them a fluid particle at a wall misses the neighbours beyond it, so
+// the wall layer can be compressed by up to half before it resists: particles stack up along walls (PBF §9) and, in
+// a resting pool, gained energy without bound. Akinci et al. 2012, whom PBF §9 points to, sample boundaries with
+// particles; for analytic shapes their contribution is integrated here instead (BoundaryDensity, ShapesDensity).
+//
+// Per iteration: FluidLambdas (density and lambda per fluid particle), FluidDeltas (PBF Eq. 12/14, gathered per
+// particle into the displacement buffer), then ApplyDisplacements (Particles.compute).
+//
+// After the velocity update of a substep (PBF Alg. 1, line 22): FluidVorticityNormals (vorticity, PBF Eq. 15, and
+// the surface normals of Akinci §2.2), FluidVelocityDeltas (XSPH viscosity PBF Eq. 17, vorticity confinement PBF
+// Eq. 16, surface tension Akinci Eq. 1-5, adhesion Akinci Eq. 6-7), ApplyFluidVelocities. These are evaluated from
+// the velocities of the substep and applied together, so no particle sees another's update half done.
+//
+// Kernels: the Spiky kernel for the density and its gradient for all gradients, Poly6 for XSPH and the artificial
+// pressure. PBF §3 takes the density from Poly6; then the corrections do not follow the gradient of the density
+// they correct, and a resting pool boiled (see FluidKernels). Volumes are m / rho = d^3 / (rho / rho_0), the lattice
+// cell scaled by the density ratio. The kernel radius is h = 4r, twice the rest spacing, as in Akinci §4, whose
+// cohesion spline peaks at h / 2.
+
+#pragma kernel FluidLambdas
+#pragma kernel FluidDeltas
+#pragma kernel FluidVorticityNormals
+#pragma kernel FluidVelocityDeltas
+#pragma kernel ApplyFluidVelocities
+#pragma kernel DrainParticles
+
+#include "../../SolverCommon.hlsl"
+#include "../../ColliderShapes.hlsl"
+
+RWStructuredBuffer<float4> _Positions;     // xyz position, w inverse mass
+RWStructuredBuffer<float4> _PrevPositions;
+RWStructuredBuffer<float4> _Predicted;
+RWStructuredBuffer<float4> _Velocities;
+RWStructuredBuffer<int> _Phases;
+StructuredBuffer<uint> _ActiveSlots;
+uint _ActiveCount;
+StructuredBuffer<uint> _Neighbors;
+StructuredBuffer<uint> _NeighborCounts;
+
+RWStructuredBuffer<float> _FluidDensities;       // rho_i / rho_0 of fluid particles, 0 for others
+RWStructuredBuffer<float> _FluidLambdas;         // lambda_i of fluid particles, 0 for others
+RWStructuredBuffer<float4> _Displacements;       // position corrections, applied by ApplyDisplacements
+RWStructuredBuffer<float4> _FluidNormals;        // xyz: Akinci's surface normal n_i
+RWStructuredBuffer<float4> _FluidVorticity;      // xyz: vorticity omega_i, w: |omega_i|
+RWStructuredBuffer<float4> _FluidVelocityDeltas; // velocity change of the substep's fluid forces
+RWStructuredBuffer<float4> _FluidBoundary;       // xyz: s grad B of the shapes and ground, w: s B (BoundaryDensity)
+
+StructuredBuffer<GpuCollider> _Colliders;
+uint _ColliderCount;
+float _ColliderT1;              // fraction of the frame at the end of the substep (Colliders.compute)
+float4 _GroundPlane;            // xyz normal, w offset
+uint _GroundEnabled;
+
+float _KernelRadius;            // h
+float _Poly6Coefficient;        // 315 / (64 pi h^3)
+float _SpikyCoefficient;        // 45 / (pi h^4)
+float _InvRestDensity;          // 1 / rho_0, the Spiky sum over the rest lattice
+float _SolidWeight;             // s, Flex Eq. 27
+float _Regularization;          // epsilon per unit inverse mass, PBF Eq. 11
+float _ArtificialPressureScale; // k / G, see FluidDeltas
+float _InvArtificialPressureW;  // 1 / W(dq), dq = 0.2 h (PBF Eq. 13)
+float _ViscosityBlend;          // c of PBF Eq. 17 for one substep
+float _Vorticity;               // epsilon of PBF Eq. 16, m/s
+float _SurfaceTension;          // gamma, Akinci Eq. 1 and 3
+float _Adhesion;                // beta, Akinci Eq. 6
+float _SubstepDt;
+float _RestSpacing;             // d = 2r
+float _BoundaryCoefficient;     // c, see BoundaryDensity
+
+// Poly6 kernel from the squared distance (r^2 < h^2).
+float Poly6(float distanceSq)
+{
+    float t = 1.0 - distanceSq / (_KernelRadius * _KernelRadius);
+    return _Poly6Coefficient * t * t * t;
+}
+
+// Spiky kernel 15 / (pi h^3) (1 - r/h)^3 at distance r < h, the kernel of the density.
+float Spiky(float r)
+{
+    float t = 1.0 - r / _KernelRadius;
+    return _SpikyCoefficient * _KernelRadius / 3.0 * t * t * t;
+}
+
+// Gradient of the Spiky kernel with respect to x_i for d = x_i - x_j at distance r (0 < r < h). It points from i
+// towards j.
+float3 SpikyGradient(float3 d, float r)
+{
+    float t = 1.0 - r / _KernelRadius;
+    return (-_SpikyCoefficient * t * t / r) * d;
+}
+
+// Akinci Eq. 2: C(r) = 32 / (pi h^9) * { (h - r)^3 r^3 for 2r > h; 2 (h - r)^3 r^3 - h^6 / 64 for 2r <= h },
+// written with q = r / h. Repulsive below r = 0.27 h, most attractive at h / 2, the rest spacing.
+float Cohesion(float r)
+{
+    float q = r / _KernelRadius;
+    float s = (1.0 - q) * (1.0 - q) * (1.0 - q) * q * q * q;
+    float shape = q > 0.5 ? s : 2.0 * s - 1.0 / 64.0;
+    return 32.0 / (3.14159265 * _KernelRadius * _KernelRadius * _KernelRadius) * shape;
+}
+
+// Akinci Eq. 7: A(r) = 0.007 / h^3.25 * (-4 r^2 / h + 6r - 2h)^(1/4) for h / 2 < r <= h, i.e.
+// 0.007 / h^3 * (-4 q^2 + 6 q - 2)^(1/4). Attraction only, between h / 2 and h.
+float AdhesionShape(float r)
+{
+    float q = r / _KernelRadius;
+    float inner = max(-4.0 * q * q + 6.0 * q - 2.0, 0.0);
+    return q > 0.5 ? 0.007 / (_KernelRadius * _KernelRadius * _KernelRadius) * sqrt(sqrt(inner)) : 0.0;
+}
+
+// Density B that a solid half-space adds to a fluid particle at distance phi in front of its surface, and dB / dphi.
+// The neighbours the particle misses there are those of the fluid's rest lattice continued into the solid: layers
+// parallel to the surface, d apart, the first d / 2 behind it, as below the bottom layer of a lattice resting on the
+// surface. Spread evenly over its plane (areal density 1 / d^2), a layer at distance z < h adds
+//     L(z) = 1 / d^2 * integral W(sqrt(rho^2 + z^2)) 2 pi rho drho = c (u^4 / 4 - u^5 / 5),  u = 1 - z / h,
+// to the Spiky sum, with c = 30 / (h d^2), here fitted to the lattice (FluidKernels.BoundaryLayerCoefficient, 0.2%
+// less) so that the bottom layer of a resting cubic lattice is exactly at rest density; one layer up nothing is
+// missing, and L = 0. A particle inside the solid counts as at its surface. Curved shapes and edges are taken as
+// their tangent plane, which slightly overestimates convex ones.
+float BoundaryDensity(float phi, out float derivative)
+{
+    float density = 0.0;
+    derivative = 0.0;
+    float z = max(phi, 0.0) + 0.5 * _RestSpacing;
+    for (uint layer = 0; layer < 8 && z < _KernelRadius; layer++)
+    {
+        float u = 1.0 - z / _KernelRadius;
+        float u3 = u * u * u;
+        density += _BoundaryCoefficient * u3 * u * (0.25 - 0.2 * u);
+        // dL/dz = c (u^3 - u^4) du/dz, du/dz = -1/h
+        derivative -= _BoundaryCoefficient * u3 * (1.0 - u) / _KernelRadius;
+        z += _RestSpacing;
+    }
+    return density;
+}
+
+// Adds a half-space of density b with gradient g to the union of those before it: free is the fraction of the kernel
+// that the union leaves free, gradient the gradient of the union's density rho_0 (1 - free). Half-spaces overlap where
+// shapes meet (two walls, a wall on the ground); summed, a lattice particle in a corner of a box would be 4% too
+// dense. Taken as fractions of the kernel that each half-space fills independently, the free fractions multiply,
+// which is exact for perpendicular planes and a separable kernel, and leaves that corner 0.5% (an edge 0.16%) above
+// rest density.
+void AddHalfSpace(float b, float3 g, inout float free, inout float3 gradient)
+{
+    float fraction = min(b * _InvRestDensity, 1.0);
+    gradient = gradient * (1.0 - fraction) + g * free;
+    free *= 1.0 - fraction;
+}
+
+// Density that the ground plane and the collision shapes near x add (BoundaryDensity), and its gradient.
+float ShapesDensity(float3 x, out float3 gradient)
+{
+    float free = 1.0;
+    gradient = 0.0;
+    float derivative;
+    if (_GroundEnabled != 0)
+    {
+        float b = BoundaryDensity(dot(_GroundPlane.xyz, x) + _GroundPlane.w, derivative);
+        AddHalfSpace(b, derivative * _GroundPlane.xyz, free, gradient);
+    }
+    for (uint k = 0; k < _ColliderCount; k++)
+    {
+        GpuCollider c = _Colliders[k];
+        float3 position;
+        float4 rotation;
+        ColliderPose(c, _ColliderT1, position, rotation);
+        float3 local = InverseRotateVector(rotation, x - position);
+        // size.w bounds the shape around its origin; negative means unbounded (plane).
+        float reach = c.size.w + _KernelRadius;
+        if (c.size.w >= 0.0 && dot(local, local) > reach * reach)
+            continue;
+        float3 localNormal;
+        float phi = ShapeDistance(c, local, localNormal);
+        if (phi >= _KernelRadius)
+            continue;
+        float b = BoundaryDensity(phi, derivative);
+        AddHalfSpace(b, derivative * RotateVector(rotation, localNormal), free, gradient);
+    }
+    return (1.0 - free) / _InvRestDensity;
+}
+
+// Density constraint of every fluid particle: rho_i (PBF Eq. 2 with Flex Eq. 27 and the shapes, ShapesDensity), C_i,
+// and lambda_i (PBF Eq. 11) with the inverse masses of all particles it moves. The constraint is unilateral (Flex
+// Eq. 26): lambda = 0 unless the particle is compressed. The shapes do not move, so their gradient only adds to the
+// particle's own.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void FluidLambdas(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float density = 0.0;
+    float lambda = 0.0;
+    float4 boundary = 0.0;
+    if (IsFluid(_Phases[slot]))
+    {
+        float4 xi = _Positions[slot];
+        float h2 = _KernelRadius * _KernelRadius;
+        float sum = Spiky(0.0);
+        float3 gradientI = 0.0;     // rho_0 grad_i C_i
+        float otherTerms = 0.0;     // rho_0^2 sum_j w_j |grad_j C_i|^2
+        uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
+        for (uint k = 0; k < neighborCount; k++)
+        {
+            uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
+            float4 xj = _Positions[other];
+            float3 d = xi.xyz - xj.xyz;
+            float distanceSq = dot(d, d);
+            if (distanceSq >= h2)
+                continue;
+            float weight = IsFluid(_Phases[other]) ? 1.0 : _SolidWeight;
+            float r = sqrt(distanceSq);
+            sum += weight * Spiky(r);
+            if (r > 1e-9 * _KernelRadius)
+            {
+                float3 g = weight * SpikyGradient(d, r);
+                gradientI += g;
+                otherTerms += xj.w * dot(g, g);
+            }
+        }
+        float3 shapesGradient;
+        float shapes = ShapesDensity(xi.xyz, shapesGradient);
+        boundary = _SolidWeight * float4(shapesGradient, shapes);
+        sum += boundary.w;
+        gradientI += boundary.xyz;
+        density = sum * _InvRestDensity;
+        float c = density - 1.0;
+        float denominator = (xi.w * dot(gradientI, gradientI) + otherTerms) * _InvRestDensity * _InvRestDensity
+            + _Regularization * xi.w;
+        if (c > 0.0 && denominator > 0.0)
+            lambda = -c / denominator;
+    }
+    _FluidDensities[slot] = density;
+    _FluidLambdas[slot] = lambda;
+    _FluidBoundary[slot] = boundary;
+}
+
+// Position correction of every particle from the density constraints it takes part in:
+//     dx_k = w_k / rho_0 * (sum_j (c_j lambda_k + c_k lambda_j + s_corr) grad W(x_k - x_j) + lambda_k s grad B)
+// i.e. its own constraint (if it is fluid) and those of its fluid neighbours (PBF Eq. 12, mass weighted); the last
+// term pushes a fluid particle away from the shapes (FluidLambdas). A solid particle has lambda 0 and receives only
+// the second term, the push of the fluid around it.
+//
+// The artificial pressure s_corr = -k (W(r) / W(dq))^4 (PBF Eq. 13-14) acts between fluid particles. PBF adds it to
+// lambda with unit masses; here it is scaled by 2 / ((w_i + w_j) G), G = sum |grad C|^2 of a particle at rest
+// density, so it moves equal masses as in PBF, does not depend on the resolution, and conserves momentum between
+// different masses.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void FluidDeltas(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float4 xi = _Positions[slot];
+    if (xi.w <= 0.0)
+        return;
+
+    bool fluidI = IsFluid(_Phases[slot]);
+    float lambdaI = _FluidLambdas[slot];
+    float h2 = _KernelRadius * _KernelRadius;
+    float3 sum = 0.0;
+    uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
+    for (uint k = 0; k < neighborCount; k++)
+    {
+        uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
+        bool fluidJ = IsFluid(_Phases[other]);
+        if (!fluidI && !fluidJ)
+            continue;
+        float4 xj = _Positions[other];
+        float3 d = xi.xyz - xj.xyz;
+        float distanceSq = dot(d, d);
+        if (distanceSq >= h2)
+            continue;
+        float r = sqrt(distanceSq);
+        if (r <= 1e-9 * _KernelRadius)
+            continue;
+
+        float weight;
+        if (fluidI && fluidJ)
+        {
+            weight = lambdaI + _FluidLambdas[other];
+            if (_ArtificialPressureScale > 0.0)
+            {
+                float ratio = Poly6(distanceSq) * _InvArtificialPressureW;
+                ratio *= ratio;
+                weight -= _ArtificialPressureScale * ratio * ratio * 2.0 / (xi.w + xj.w);
+            }
+        }
+        else
+        {
+            weight = _SolidWeight * (fluidI ? lambdaI : _FluidLambdas[other]);
+        }
+        sum += weight * SpikyGradient(d, r);
+    }
+    if (fluidI)
+        sum += lambdaI * _FluidBoundary[slot].xyz;
+
+    float3 delta = (xi.w * _InvRestDensity) * sum;
+    if (any(delta != 0.0))
+        _Displacements[slot] += float4(delta, 0.0);
+}
+
+// Volume of a fluid particle: the lattice cell d^3 at rest density, scaled by its density ratio (which is never 0: the
+// particle counts itself).
+float Volume(uint slot)
+{
+    return _RestSpacing * _RestSpacing * _RestSpacing / _FluidDensities[slot];
+}
+
+// Vorticity omega_i = sum_j V_j v_ij x grad_j W(x_i - x_j), v_ij = v_j - v_i (PBF Eq. 15, with the neighbours'
+// volumes so it is a rate in 1/s), and Akinci's surface normal n_i = h sum_j V_j grad W(x_i - x_j) over the
+// particles of the same fluid (Akinci §2.2): about 0 inside, growing with the curvature at the surface.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void FluidVorticityNormals(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    int phase = _Phases[slot];
+    if (!IsFluid(phase))
+        return;
+
+    float3 xi = _Positions[slot].xyz;
+    float3 vi = _Velocities[slot].xyz;
+    float h2 = _KernelRadius * _KernelRadius;
+    float3 omega = 0.0;
+    float3 normal = 0.0;
+    uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
+    for (uint k = 0; k < neighborCount; k++)
+    {
+        uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
+        int otherPhase = _Phases[other];
+        if (!IsFluid(otherPhase))
+            continue;
+        float3 d = xi - _Positions[other].xyz;
+        float distanceSq = dot(d, d);
+        if (distanceSq >= h2)
+            continue;
+        float r = sqrt(distanceSq);
+        if (r <= 1e-9 * _KernelRadius)
+            continue;
+        float3 g = SpikyGradient(d, r);
+        float volume = Volume(other);
+        // grad_j W(x_i - x_j) = -g
+        omega += volume * cross(_Velocities[other].xyz - vi, -g);
+        if (((phase ^ otherPhase) & PHASE_GROUP_MASK) == 0)
+            normal += volume * g;
+    }
+    _FluidVorticity[slot] = float4(omega, length(omega));
+    _FluidNormals[slot] = float4(_KernelRadius * normal, 0.0);
+}
+
+// Velocity changes of the fluid forces, from the velocities, normals and vorticities of this substep:
+//  - XSPH viscosity (PBF Eq. 17) between fluid particles: v_i += c sum_j V_ij W_ij (v_j - v_i), with the mean
+//    volume V_ij of the two (see Volume) and the weight 2 m_j / (m_i + m_j), so pairs of different masses exchange
+//    equal and opposite momentum;
+//  - vorticity confinement (PBF Eq. 16): f = epsilon (N x omega_i), N = eta / |eta|, eta = grad |omega| (the SPH
+//    gradient sum_j V_j (|omega_j| - |omega_i|) grad W);
+//  - surface tension between particles of the same fluid (Akinci Eq. 1-5):
+//    F_i<-j = K_ij (-gamma m_i m_j C(r) x_ij / r - gamma m_i (n_i - n_j)), K_ij = 2 rho_0 / (rho_i + rho_j);
+//  - adhesion between fluid particle i and solid particle k (Akinci Eq. 6): F_i<-k = -beta m_i Psi_k A(r) x_ik / r,
+//    and the opposite force on k. Psi_k = rho_0 V_k is the fluid mass that k stands for: k counts in the density
+//    like s fluid particles (Flex Eq. 27), so its volume is s d^3 and Psi_k = s m_i.
+// Forces are integrated over the substep: dv = dt F / m. The pairwise forces conserve momentum.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void FluidVelocityDeltas(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float4 xi = _Positions[slot];
+    int phase = _Phases[slot];
+    bool fluidI = IsFluid(phase);
+    float3 dv = 0.0;
+    if (xi.w > 0.0 && (fluidI || _Adhesion > 0.0))
+    {
+        float3 vi = _Velocities[slot].xyz;
+        float massI = 1.0 / xi.w;
+        float densityI = _FluidDensities[slot];
+        float3 normalI = _FluidNormals[slot].xyz;
+        float4 omegaI = _FluidVorticity[slot];
+        float h2 = _KernelRadius * _KernelRadius;
+        float3 acceleration = 0.0;
+        float3 eta = 0.0;
+        uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
+        for (uint k = 0; k < neighborCount; k++)
+        {
+            uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
+            int otherPhase = _Phases[other];
+            bool fluidJ = IsFluid(otherPhase);
+            if (!fluidI && !fluidJ)
+                continue;
+            float4 xj = _Positions[other];
+            float3 d = xi.xyz - xj.xyz;
+            float distanceSq = dot(d, d);
+            if (distanceSq >= h2)
+                continue;
+            float r = sqrt(distanceSq);
+            if (r <= 1e-9 * _KernelRadius)
+                continue;
+            float3 direction = d / r;
+
+            if (fluidI && fluidJ)
+            {
+                float densityJ = _FluidDensities[other];
+                // A kinematic fluid neighbour acts as infinitely heavy.
+                float massWeight = xj.w > 0.0 ? 2.0 * xi.w / (xi.w + xj.w) : 2.0;
+                float meanVolume = 2.0 * _RestSpacing * _RestSpacing * _RestSpacing / (densityI + densityJ);
+                dv += _ViscosityBlend * meanVolume * massWeight * Poly6(distanceSq)
+                    * (_Velocities[other].xyz - vi);
+
+                if (_Vorticity > 0.0)
+                    eta += Volume(other) * (_FluidVorticity[other].w - omegaI.w) * SpikyGradient(d, r);
+
+                if (_SurfaceTension > 0.0 && ((phase ^ otherPhase) & PHASE_GROUP_MASK) == 0)
+                {
+                    float correction = 2.0 / (densityI + densityJ);
+                    float massJ = xj.w > 0.0 ? 1.0 / xj.w : massI;
+                    acceleration -= correction * _SurfaceTension
+                        * (massJ * Cohesion(r) * direction + (normalI - _FluidNormals[other].xyz));
+                }
+            }
+            else if (_Adhesion > 0.0)
+            {
+                // Fluid i attracted by solid j, or solid i by fluid j (the reaction, per unit mass of i).
+                float fluidMass = fluidI ? massI : (xj.w > 0.0 ? 1.0 / xj.w : 0.0);
+                float force = _Adhesion * _SolidWeight * fluidMass * fluidMass * AdhesionShape(r);
+                acceleration -= (force / massI) * direction;
+            }
+        }
+
+        if (fluidI && _Vorticity > 0.0)
+        {
+            float etaLength = length(eta);
+            if (etaLength > 1e-12)
+                acceleration += _Vorticity * cross(eta / etaLength, omegaI.xyz);
+        }
+        dv += _SubstepDt * acceleration;
+    }
+    _FluidVelocityDeltas[slot] = float4(dv, 0.0);
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void ApplyFluidVelocities(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float3 dv = _FluidVelocityDeltas[slot].xyz;
+    if (any(dv != 0.0))
+        _Velocities[slot] += float4(dv, 0.0);
+}
+
+// Drains: fluid particles inside one of the boxes are taken out of the simulation. Their slots go to _DrainedList
+// (entry 0 counts them), which the CPU reads back to tell the particles' owners (SolverCore.ParticlesDrained).
+// Until the owner frees it, a drained particle is parked: kinematic, hidden, no longer fluid, at rest in a cell of
+// its own far below the scene, where it meets nothing (the neighbour search skips pairs of kinematic particles).
+struct Drain
+{
+    float4 center;       // xyz centre, w unused
+    float4 halfExtents;  // xyz half size, w unused
+    float4 rotation;     // unit quaternion of the box
+};
+
+StructuredBuffer<Drain> _Drains;
+uint _DrainCount;
+RWStructuredBuffer<uint> _DrainedList;   // [0] count, then slots
+uint _DrainedListCapacity;
+float _ParkSpacing;
+
+// Rotates v by the inverse of the unit quaternion q.
+float3 InverseRotate(float4 q, float3 v)
+{
+    float3 t = 2.0 * cross(-q.xyz, v);
+    return v + q.w * t + cross(-q.xyz, t);
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void DrainParticles(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    int phase = _Phases[slot];
+    float4 x = _Positions[slot];
+    if (!IsFluid(phase) || x.w <= 0.0)
+        return;
+
+    bool inside = false;
+    for (uint k = 0; k < _DrainCount; k++)
+    {
+        Drain drain = _Drains[k];
+        float3 local = InverseRotate(drain.rotation, x.xyz - drain.center.xyz);
+        inside = inside || all(abs(local) <= drain.halfExtents.xyz);
+    }
+    if (!inside)
+        return;
+
+    uint index;
+    InterlockedAdd(_DrainedList[0], 1, index);
+    if (index >= _DrainedListCapacity)
+        return;  // the list is full: drained in a later frame
+    _DrainedList[1 + index] = slot;
+
+    float4 parked = float4(_ParkSpacing * (float)(slot % 4096u), -1.0e4 - _ParkSpacing * (float)(slot / 4096u),
+        -1.0e4, 0.0);
+    _Positions[slot] = parked;
+    _PrevPositions[slot] = parked;
+    _Predicted[slot] = parked;
+    _Velocities[slot] = 0.0;
+    _Phases[slot] = (phase & ~PHASE_FLUID) | PHASE_HIDDEN;
+}

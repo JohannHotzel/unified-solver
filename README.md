@@ -28,6 +28,9 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
      at 45 N and an unbreakable rope. W toggles the wind, R rebuilds.
    - `05_RigidAndSoftBodies`: a tower of boxes, rings dropped into a bin, and a rigid, a soft and a plastic bunny.
      R rebuilds.
+   - `06_Fluids`: a tank of water with a ball of water dropped into it and boxes that float or sink by their
+     density, a stream poured into a drain, and a water balloon that is pulled open after 4 s. T tears the balloon
+     early, R rebuilds.
 3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
    `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
 
@@ -60,7 +63,9 @@ bending constraint. Without a mesh it uses a 1 × 1 m grid; `ClothMeshes.Grid` a
 suitable meshes in code. Pin regions (boxes in mesh space) hold vertices in place and follow the transform. The
 settings cover areal density, stretch and bending compliance (0 = inextensible), tethers to the pins, self-collision,
 air drag and lift (with `SolverSettings.wind`) and, for closed meshes, a pressure: the enclosed volume is held at
-pressure × rest volume, so 1 keeps the volume and larger values inflate the skin.
+pressure × rest volume, so 1 keeps the volume and larger values inflate the skin. A tear force above 0 lets
+overloaded edges tear, one per step; a torn closed cloth stops holding its volume (`ClothInstance.Torn` reports the
+removed triangles).
 
 Add **Unified Solver → Rope** for a rope between two points: a chain of particles with stretch links and
 bending struts, optionally pinned at either end and with a weight at the end. A break force above 0 lets links snap
@@ -106,6 +111,35 @@ Tips:
 - **Size:** the particle diameter 2r is the lattice spacing, so features thinner than 2r disappear. Shape matching
   converges more slowly with more particles per body, so small to medium bodies work best (Flex §11).
 
+## Fluids
+
+Add **Unified Solver → Fluid** to a child of a solver to fill a box, a ball or the inside of a baked distance field
+with fluid, **Unified Solver → Fluid Emitter** for a stream from a disc along the transform's forward (blue) axis,
+and **Unified Solver → Fluid Drain** for a box that takes the fluid entering it out of every solver. The fluid is
+Position Based Fluids (Macklin & Müller 2013) inside the unified solver (Flex §7): every fluid particle carries a
+density constraint, and solid particles, colliders and the ground count in the density. Bodies therefore float or
+sink by their density, fluids of different densities layer, and each particle group is a fluid of its own that
+does not mix with the others. Under the hood the components use `FluidInstance`, `FluidShapes` and `FluidEmitter`,
+which also work on a bare `SolverCore`.
+
+`SolverSettings` holds the fluid parameters: XSPH viscosity and vorticity confinement (PBF), surface tension and
+adhesion to solid particles (Akinci et al. 2013), artificial pressure, the weight of solids in the density, and the
+relaxation of the density constraint. A `ParticleRenderer` draws fluid in its own colour; set its filter to
+fluid only when bodies and cloth draw themselves.
+
+Tips:
+- **Steps, not substeps.** Neighbours are found once per step, so fluids want short steps: the tests and the
+  sample use a time step of 1/240 s with 1 substep and 10 iterations (Max Steps Per Frame at least 4).
+- **Surface tension** of Akinci's γ = 1 is meant for millimetre particles. Its accelerations do not shrink with the
+  particle size, so centimetre particles want γ ≤ 0.1 (the sample uses 0.05). Stronger tension pulls thin streams
+  apart and back into the emitter.
+- **Fluid contacts are frictionless**, against colliders and the ground too, so droplets that leave a container
+  slide away. Keep fluid in containers, or let drains catch it.
+- **Water balloons** need a cloth particle at least half as heavy as a fluid particle and mesh edges of about 2r,
+  or the fluid squeezes through the cloth (the sample: 30 kg/m² at r = 2.5 cm).
+- **Pinning and moving particles is infinitely strong.** When pulling cloth open that way, stop before letting go,
+  or overstretched edges snap back (see `FluidsSample`).
+
 ## Colliders
 
 Add **Unified Solver → Solver Collider** to a GameObject with a Sphere, Box or Capsule collider, or set its source
@@ -134,3 +168,4 @@ Assets/unified-solver/
 - Bender, J., Müller, M. & Macklin, M. (2017). *A Survey on Position Based Dynamics*.
 - Macklin, M. et al. (2019). *Small Steps in Physics Simulation*.
 - Müller, M. et al. (2016). *A Robust Method to Extract the Rotational Part of Deformations*.
+- Akinci, N., Akinci, G. & Teschner, M. (2013). *Versatile Surface Tension and Adhesion for SPH Fluids*.

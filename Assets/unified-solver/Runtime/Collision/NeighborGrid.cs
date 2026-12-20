@@ -10,7 +10,10 @@ namespace UnifiedSolver
     /// </summary>
     sealed class NeighborGrid : IDisposable
     {
-        public const int MaxNeighbors = 64;  // MAX_NEIGHBORS in SolverCommon.hlsl
+        // MAX_NEIGHBORS in SolverCommon.hlsl. A fluid particle lists every particle within its kernel radius 4r plus
+        // the collision margin: (4/3) pi (2 + m / 2)^3 particles of a lattice of spacing 2r, 48 at rest density for
+        // m = 0.5 and 65 for m = 1, a little more where the fluid is compressed. Contacts alone need far fewer.
+        public const int MaxNeighbors = 96;
 
         static readonly int CellStartsId = Shader.PropertyToID("_CellStarts");
         static readonly int ParticleCellsId = Shader.PropertyToID("_ParticleCells");
@@ -21,6 +24,7 @@ namespace UnifiedSolver
         static readonly int TableSizeId = Shader.PropertyToID("_TableSize");
         static readonly int InvCellSizeId = Shader.PropertyToID("_InvCellSize");
         static readonly int SearchRadiusId = Shader.PropertyToID("_SearchRadius");
+        static readonly int FluidSearchRadiusId = Shader.PropertyToID("_FluidSearchRadius");
         static readonly int RestFilterDistanceId = Shader.PropertyToID("_RestFilterDistance");
 
         readonly ComputeShader shader;
@@ -66,24 +70,29 @@ namespace UnifiedSolver
 
         /// <summary>
         /// Records the grid build and the neighbour lists for the current positions. Pairs closer than
-        /// <paramref name="searchRadius"/> that may collide according to their phases become neighbours.
+        /// <paramref name="searchRadius"/> that may interact according to their phases become neighbours; pairs with
+        /// a fluid particle already within <paramref name="fluidSearchRadius"/> (its kernel radius plus margin).
         /// </summary>
+        /// <param name="fluidSearchRadius">0 when there are no fluid particles.</param>
         /// <param name="restPositions">float4 per slot: rest position, w = 1 if set (self-collision filter).</param>
         /// <param name="restFilterDistance">Particles of one group closer than this at rest never collide.</param>
         public void RecordBuild(CommandBuffer cmd, GraphicsBuffer positions, GraphicsBuffer phases,
             GraphicsBuffer restPositions, GraphicsBuffer activeSlots, int activeCount, float searchRadius,
-            float restFilterDistance)
+            float fluidSearchRadius, float restFilterDistance)
         {
             if (activeCount <= 0)
                 return;
             if (!(searchRadius > 0f))
                 throw new ArgumentOutOfRangeException(nameof(searchRadius));
 
+            // Cells as large as the largest search radius, so the 27 cells around a particle cover it.
+            float cellSize = Mathf.Max(searchRadius, fluidSearchRadius);
             int particleGroups = SolverShaders.GroupCount(activeCount);
             cmd.SetComputeIntParam(shader, TableSizeId, TableSize);
             cmd.SetComputeIntParam(shader, ShaderIds.ActiveCount, activeCount);
-            cmd.SetComputeFloatParam(shader, InvCellSizeId, 1f / searchRadius);
+            cmd.SetComputeFloatParam(shader, InvCellSizeId, 1f / cellSize);
             cmd.SetComputeFloatParam(shader, SearchRadiusId, searchRadius);
+            cmd.SetComputeFloatParam(shader, FluidSearchRadiusId, fluidSearchRadius);
             cmd.SetComputeFloatParam(shader, RestFilterDistanceId, restFilterDistance);
 
             cmd.SetComputeBufferParam(shader, clearKernel, CellStartsId, CellStarts);

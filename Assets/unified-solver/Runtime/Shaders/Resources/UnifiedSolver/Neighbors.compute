@@ -1,7 +1,9 @@
 // Neighbour search with a sorted hash grid (Flex §9), run once per step on the positions at the start of the step.
 // Counting sort: ClearCells -> HashParticles (bucket and rank per particle, counts per bucket) -> exclusive scan of
 // the counts (GpuScan) -> ScatterSorted. BuildNeighbors then stores, per particle, every particle within
-// _SearchRadius that it may collide with. All substeps of the step reuse these lists (Small Steps §4.2).
+// _SearchRadius that it may interact with, and for pairs with a fluid particle every one within _FluidSearchRadius
+// (the fluid kernel radius plus margin), so the density and the fluid forces see the whole kernel. Cells are as
+// large as the larger radius. All substeps of the step reuse these lists (Small Steps §4.2).
 
 #pragma kernel ClearCells
 #pragma kernel HashParticles
@@ -28,6 +30,7 @@ RWStructuredBuffer<uint> _NeighborCounts; // per particle slot
 uint _TableSize;
 float _InvCellSize;
 float _SearchRadius;
+float _FluidSearchRadius;
 float _RestFilterDistance;
 
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
@@ -73,6 +76,8 @@ void BuildNeighbors(uint3 id : SV_DispatchThreadID)
     float restFilterSq = _RestFilterDistance * _RestFilterDistance;
     int3 cell = CellCoord(xi.xyz, _InvCellSize);
     float radiusSq = _SearchRadius * _SearchRadius;
+    float fluidRadiusSq = _FluidSearchRadius * _FluidSearchRadius;
+    bool fluidI = IsFluid(phase);
     uint count = 0;
 
     // Two of the 27 cells can hash to the same bucket, and a bucket also holds particles of unrelated cells. A
@@ -94,12 +99,15 @@ void BuildNeighbors(uint3 id : SV_DispatchThreadID)
             if (any(CellCoord(xj.xyz, _InvCellSize) != neighborCell))
                 continue;
             float3 d = xi.xyz - xj.xyz;
-            if (dot(d, d) >= radiusSq)
+            float distanceSq = dot(d, d);
+            if (distanceSq >= max(radiusSq, fluidRadiusSq))
                 continue;
             if (xi.w <= 0.0 && xj.w <= 0.0)
                 continue;
             int otherPhase = _Phases[other];
-            if (!PhasesCollide(phase, otherPhase))
+            if (distanceSq >= (fluidI || IsFluid(otherPhase) ? fluidRadiusSq : radiusSq))
+                continue;
+            if (!PhasesInteract(phase, otherPhase))
                 continue;
 
             // Self-collision of cloth and ropes: particles of the same group that are closer than the contact

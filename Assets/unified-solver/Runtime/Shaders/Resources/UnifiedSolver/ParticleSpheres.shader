@@ -6,6 +6,8 @@ Shader "UnifiedSolver/ParticleSpheres"
     {
         _BaseColor("Color", Color) = (1, 1, 1, 1)
         _KinematicColor("Kinematic Color", Color) = (0.15, 0.15, 0.15, 1)
+        _FluidColor("Fluid Color", Color) = (0.2, 0.5, 1, 1)
+        _ParticleFilter("Particle Filter", Float) = 0
         [Toggle] _ColorByGroup("Color By Group", Float) = 1
     }
 

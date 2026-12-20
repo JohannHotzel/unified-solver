@@ -85,4 +85,67 @@ float PlaneDistance(float3 p, out float3 normal)
     return p.y;
 }
 
+// Signed distance fields of mesh colliders (ColliderSet). Bound by the kernels that evaluate shapes.
+StructuredBuffer<SdfInfo> _SdfInfos;
+StructuredBuffer<float> _SdfValues;
+
+float SdfValue(SdfInfo info, int3 cell)
+{
+    int3 res = info.resolution.xyz;
+    return _SdfValues[info.resolution.w + (cell.z * res.y + cell.y) * res.x + cell.x];
+}
+
+// Trilinear interpolation of the samples at boundsMin + index * cellSize. Outside the grid the distance to the
+// grid is added, which is enough to reject points that are far away.
+float SampleSdf(SdfInfo info, float3 p)
+{
+    float cellSize = info.boundsMin.w;
+    float3 g = (p - info.boundsMin.xyz) / cellSize;
+    float3 gClamped = clamp(g, 0.0, float3(info.resolution.xyz - 1));
+    int3 i = min(int3(floor(gClamped)), info.resolution.xyz - 2);
+    float3 f = gClamped - float3(i);
+
+    float c00 = lerp(SdfValue(info, i), SdfValue(info, i + int3(1, 0, 0)), f.x);
+    float c10 = lerp(SdfValue(info, i + int3(0, 1, 0)), SdfValue(info, i + int3(1, 1, 0)), f.x);
+    float c01 = lerp(SdfValue(info, i + int3(0, 0, 1)), SdfValue(info, i + int3(1, 0, 1)), f.x);
+    float c11 = lerp(SdfValue(info, i + int3(0, 1, 1)), SdfValue(info, i + int3(1, 1, 1)), f.x);
+    float value = lerp(lerp(c00, c10, f.y), lerp(c01, c11, f.y), f.z);
+    return value + length(g - gClamped) * cellSize;
+}
+
+float SdfDistance(SdfInfo info, float3 p, out float3 normal)
+{
+    float h = 0.5 * info.boundsMin.w;
+    float3 gradient = float3(
+        SampleSdf(info, p + float3(h, 0.0, 0.0)) - SampleSdf(info, p - float3(h, 0.0, 0.0)),
+        SampleSdf(info, p + float3(0.0, h, 0.0)) - SampleSdf(info, p - float3(0.0, h, 0.0)),
+        SampleSdf(info, p + float3(0.0, 0.0, h)) - SampleSdf(info, p - float3(0.0, 0.0, h)));
+    float len = length(gradient);
+    normal = len > 1e-12 ? gradient / len : float3(0.0, 1.0, 0.0);
+    return SampleSdf(info, p);
+}
+
+// Signed distance of p, given in the shape's local frame, from the surface of shape c, and the outward normal there
+// (also in the local frame).
+float ShapeDistance(GpuCollider c, float3 p, out float3 normal)
+{
+    int type = (int)c.startPosition.w;
+    float distance;
+    if (type == SHAPE_SPHERE)
+        distance = SphereDistance(p, c.size.x, normal);
+    else if (type == SHAPE_CAPSULE)
+        distance = CapsuleDistance(p, c.size.x, c.size.y, normal);
+    else if (type == SHAPE_BOX)
+        distance = BoxDistance(p, c.size.xyz, normal);
+    else if (type == SHAPE_PLANE)
+        distance = PlaneDistance(p, normal);
+    else
+    {
+        // SDF with a uniform scale in size.x.
+        float scale = c.size.x;
+        distance = SdfDistance(_SdfInfos[(int)c.endPosition.w], p / scale, normal) * scale;
+    }
+    return distance;
+}
+
 #endif

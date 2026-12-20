@@ -20,6 +20,8 @@ namespace UnifiedSolver
 
         bool stepRequested;
         SolverColliderShape[] shapes = new SolverColliderShape[16];
+        SolverDrainShape[] drains = new SolverDrainShape[4];
+        int pushedDrains;
 
         public SolverSettings Settings => settings;
 
@@ -54,6 +56,7 @@ namespace UnifiedSolver
             }
 
             Core = new SolverCore(settings);
+            pushedDrains = 0;
             CoreCreated?.Invoke(Core);
         }
 
@@ -69,6 +72,7 @@ namespace UnifiedSolver
                 return;
 
             PushColliders();
+            PushDrains();
 
             if (stepRequested)
             {
@@ -96,6 +100,20 @@ namespace UnifiedSolver
                     shapes[count++] = shape;
             }
             Core.SetColliders(shapes.AsSpan(0, count));
+        }
+
+        // The same for every enabled SolverFluidDrain.
+        void PushDrains()
+        {
+            var active = SolverFluidDrain.Active;
+            if (active.Count == 0 && pushedDrains == 0)
+                return;
+            if (drains.Length < active.Count)
+                drains = new SolverDrainShape[Mathf.NextPowerOfTwo(active.Count)];
+            for (int i = 0; i < active.Count; i++)
+                drains[i] = active[i].GetShape(transform);
+            Core.SetDrains(drains.AsSpan(0, active.Count));
+            pushedDrains = active.Count;
         }
 
         void OnValidate() => settings?.Validate();

@@ -15,10 +15,13 @@ float _ParticleRadius;
 CBUFFER_START(UnityPerMaterial)
     half4 _BaseColor;
     half4 _KinematicColor;
+    half4 _FluidColor;
     float _ColorByGroup;
+    float _ParticleFilter;  // 0 all, 1 fluid only, 2 all but fluid (ParticleRenderer.Filter)
 CBUFFER_END
 
 #define PHASE_GROUP_MASK 0x000fffff
+#define PHASE_FLUID (1 << 21)
 #define PHASE_HIDDEN (1 << 22)
 
 struct Attributes
@@ -48,15 +51,19 @@ SphereVertex GetSphereVertex(Attributes input)
     uint slot = _ActiveSlots[input.instanceID];
     float4 particle = _Positions[slot];
     int phase = _Phases[slot];
-    // Hidden particles collapse to a point: all their triangles are degenerate and produce no fragments.
-    float radius = (phase & PHASE_HIDDEN) != 0 ? 0.0 : _ParticleRadius;
+    bool fluid = (phase & PHASE_FLUID) != 0;
+    // Hidden and filtered particles collapse to a point: all their triangles are degenerate and produce no
+    // fragments.
+    bool hidden = (phase & PHASE_HIDDEN) != 0 || (_ParticleFilter == 1.0 && !fluid) || (_ParticleFilter == 2.0 && fluid);
+    float radius = hidden ? 0.0 : _ParticleRadius;
     float3 positionSolver = particle.xyz + input.positionOS * radius;
 
     SphereVertex v;
     v.positionWS = mul(_SolverToWorld, float4(positionSolver, 1.0)).xyz;
     v.normalWS = normalize(mul((float3x3)_SolverToWorld, input.normalOS));
 
-    half3 color = _ColorByGroup > 0.5 ? GroupColor(phase) * _BaseColor.rgb : _BaseColor.rgb;
+    half3 baseColor = fluid ? _FluidColor.rgb : _BaseColor.rgb;
+    half3 color = _ColorByGroup > 0.5 ? GroupColor(phase) * baseColor : baseColor;
     v.color = particle.w > 0.0 ? color : _KinematicColor.rgb;
     return v;
 }

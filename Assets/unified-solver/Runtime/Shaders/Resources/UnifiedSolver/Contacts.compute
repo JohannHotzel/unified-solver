@@ -12,6 +12,9 @@
 //
 // Particles of shape-matched bodies carry a sampled signed distance field (Flex §5.1), which decides the contact
 // normal when they meet particles of other bodies or plain particles; see ContactNormal.
+//
+// Two fluid particles never have a contact: the density constraint keeps them apart (Fluids.compute). Contacts of a
+// fluid particle with a solid one are frictionless; the fluid's adhesion and viscosity act instead.
 
 #pragma kernel CountContacts
 #pragma kernel SolveContacts
@@ -24,6 +27,7 @@ StructuredBuffer<float4> _PrevPositions;  // positions at the start of the subst
 StructuredBuffer<float4> _StepStart;      // positions at the start of the step (friction anchors)
 StructuredBuffer<uint> _ActiveSlots;
 uint _ActiveCount;
+StructuredBuffer<int> _Phases;
 StructuredBuffer<uint> _Neighbors;
 StructuredBuffer<uint> _NeighborCounts;
 RWStructuredBuffer<int> _Deltas;
@@ -112,9 +116,10 @@ void ContactNormal(float3 xi, float3 xni, float3 gradientI, float depthI, uint s
     c = dot((xi - xni) - (xj - xnj), n) - _MaxDepenetrationSpeed * _SubstepDt;
 }
 
-// Active contact of particle slot (position xi, field gradientI / depthI) with its neighbour other: the pair
-// overlaps and its constraint is violated. Returns the normal and constraint value through n and c.
-bool ActiveContact(uint slot, float3 xi, float3 xni, float3 gradientI, float depthI, uint other,
+// Active contact of particle slot (position xi, field gradientI / depthI, fluidI if it is a fluid particle) with
+// its neighbour other: the pair overlaps, is not a pair of fluid particles, and its constraint is violated. Returns
+// the normal and constraint value through n and c.
+bool ActiveContact(uint slot, bool fluidI, float3 xi, float3 xni, float3 gradientI, float depthI, uint other,
     out float3 xj, out float3 xnj, out float3 n, out float c)
 {
     // No early return: Metal then warns of uninitialised outputs.
@@ -125,6 +130,8 @@ bool ActiveContact(uint slot, float3 xi, float3 xni, float3 gradientI, float dep
     c = 0.0;
     float dist = length(xi - xj);
     bool overlaps = dist < contactDistance && dist >= 1e-9;
+    if (overlaps && fluidI)
+        overlaps = !IsFluid(_Phases[other]);
     if (overlaps)
     {
         // Non-penetration C = |x_ij| - 2r >= 0 (Flex Eq. 22), with normals from the distance fields of bodies.
@@ -151,13 +158,15 @@ void CountContacts(uint3 id : SV_DispatchThreadID)
     float3 gradientI;
     float depthI;
     ParticleField(slot, gradientI, depthI);
+    bool fluidI = IsFluid(_Phases[slot]);
     uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
     uint contacts = 0;
     for (uint k = 0; k < neighborCount; k++)
     {
         float3 xj, xnj, n;
         float c;
-        if (ActiveContact(slot, xi, xni, gradientI, depthI, _Neighbors[slot * MAX_NEIGHBORS + k], xj, xnj, n, c))
+        if (ActiveContact(slot, fluidI, xi, xni, gradientI, depthI, _Neighbors[slot * MAX_NEIGHBORS + k], xj, xnj,
+                n, c))
             contacts++;
     }
     _ContactCounts[slot] = contacts;
@@ -189,6 +198,7 @@ void SolveContacts(uint3 id : SV_DispatchThreadID)
     float3 gradientI;
     float depthI;
     ParticleField(slot, gradientI, depthI);
+    bool fluidI = IsFluid(_Phases[slot]);
     uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
     bool bodyI = _ParticleBodies[slot] != 0;
     uint countI = max(_ContactCounts[slot], 1u);
@@ -200,7 +210,7 @@ void SolveContacts(uint3 id : SV_DispatchThreadID)
         uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
         float3 xj, xnj, n;
         float c;
-        if (!ActiveContact(slot, xi.xyz, xni, gradientI, depthI, other, xj, xnj, n, c))
+        if (!ActiveContact(slot, fluidI, xi.xyz, xni, gradientI, depthI, other, xj, xnj, n, c))
             continue;
         float invMassJ = _Positions[other].w;
 
@@ -220,6 +230,9 @@ void SolveContacts(uint3 id : SV_DispatchThreadID)
         float3 relative = (xi.xyz - FrictionAnchor(si, xni, stepStartSeparation, _ParticleRadius))
             - (xj - FrictionAnchor(sj, xnj, stepStartSeparation, _ParticleRadius));
         float3 tangential = relative - dot(relative, n) * n;
+        // Contacts with fluid particles are frictionless.
+        if (fluidI || IsFluid(_Phases[other]))
+            tangential = 0.0;
         float tangentialLength = length(tangential);
         float depth = -c;
 

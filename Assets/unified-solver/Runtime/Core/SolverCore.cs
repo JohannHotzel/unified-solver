@@ -29,6 +29,7 @@ namespace UnifiedSolver
         readonly ComputeShader colliderKernels;
         readonly ComputeShader triangleKernels;
         readonly ComputeShader shapeMatchingKernels;
+        readonly ComputeShader fluidKernels;
         readonly int writeKernel;
         readonly int predictKernel;
         readonly int applyDeltasKernel;
@@ -48,6 +49,12 @@ namespace UnifiedSolver
         readonly int volumeSolveKernel;
         readonly int volumeApplyKernel;
         readonly int shapeMatchKernel;
+        readonly int fluidLambdasKernel;
+        readonly int fluidDeltasKernel;
+        readonly int fluidVorticityNormalsKernel;
+        readonly int fluidVelocityDeltasKernel;
+        readonly int applyFluidVelocitiesKernel;
+        readonly int drainKernel;
 
         readonly NeighborGrid grid;
         readonly ColliderSet colliders = new();
@@ -70,9 +77,23 @@ namespace UnifiedSolver
         readonly GraphicsBuffer activeSlots;    // uint, the first activeCount entries are valid
         readonly GraphicsBuffer restPositions;  // float4: rest position, w 1 if set (self-collision filter)
         readonly GraphicsBuffer externalDeltaV; // float4: velocity change from aerodynamics, per substep
+        readonly GraphicsBuffer fluidDensities; // float: density / rest density of fluid particles (Fluids.compute)
+        readonly GraphicsBuffer fluidLambdas;   // float: lambda of the density constraint
+        readonly GraphicsBuffer fluidNormals;   // float4: surface normal of Akinci et al. 2013
+        readonly GraphicsBuffer fluidVorticity; // float4: vorticity, w its length
+        readonly GraphicsBuffer fluidVelocityDeltas; // float4: velocity change of the fluid forces, per substep
+        readonly GraphicsBuffer fluidBoundary;  // float4: density of the shapes at a fluid particle and its gradient
         readonly Vector4[] restPositionsCpu;
         bool restPositionsDirty;
         readonly bool[] kinematic;              // inverse mass 0, as last written; drives the constraint colouring
+        readonly bool[] fluid;                  // fluid phase flag, as last written
+        int fluidCount;
+        readonly DrainSet drains = new();
+        readonly int[] writeEpochs;             // drain epoch at the last write of each slot, see ProcessDrained
+        readonly List<int> drainedSlots = new();
+        float fluidConstantsRadius = -1f;       // particle radius the fluid constants below were computed for
+        double fluidRestDensity;                // n0, FluidKernels.RestDensity
+        double fluidGradientSum;                // G = sum |grad C|^2 at rest density, per unit inverse mass
 
         GraphicsBuffer writeSlots;
         GraphicsBuffer writeStates;
@@ -117,6 +138,13 @@ namespace UnifiedSolver
             volumeApplyKernel = triangleKernels.FindKernel("VolumeApply");
             shapeMatchingKernels = SolverShaders.LoadCompute(SolverShaders.ShapeMatchingPath);
             shapeMatchKernel = shapeMatchingKernels.FindKernel("ShapeMatch");
+            fluidKernels = SolverShaders.LoadCompute(SolverShaders.FluidsPath);
+            fluidLambdasKernel = fluidKernels.FindKernel("FluidLambdas");
+            fluidDeltasKernel = fluidKernels.FindKernel("FluidDeltas");
+            fluidVorticityNormalsKernel = fluidKernels.FindKernel("FluidVorticityNormals");
+            fluidVelocityDeltasKernel = fluidKernels.FindKernel("FluidVelocityDeltas");
+            applyFluidVelocitiesKernel = fluidKernels.FindKernel("ApplyFluidVelocities");
+            drainKernel = fluidKernels.FindKernel("DrainParticles");
 
             int capacity = settings.maxParticles;
             allocator = new ParticleAllocator(capacity);
@@ -128,6 +156,8 @@ namespace UnifiedSolver
             activeSlotsCpu = new int[capacity];
             restPositionsCpu = new Vector4[capacity];
             kinematic = new bool[capacity];
+            fluid = new bool[capacity];
+            writeEpochs = new int[capacity];
 
             positions = CreateBuffer(capacity, 16, "Positions");
             prevPositions = CreateBuffer(capacity, 16, "PrevPositions");
@@ -141,6 +171,12 @@ namespace UnifiedSolver
             activeSlots = CreateBuffer(capacity, sizeof(uint), "ActiveSlots");
             restPositions = CreateBuffer(capacity, 16, "RestPositions");
             externalDeltaV = CreateBuffer(capacity, 16, "ExternalDeltaV");
+            fluidDensities = CreateBuffer(capacity, sizeof(float), "FluidDensities");
+            fluidLambdas = CreateBuffer(capacity, sizeof(float), "FluidLambdas");
+            fluidNormals = CreateBuffer(capacity, 16, "FluidNormals");
+            fluidVorticity = CreateBuffer(capacity, 16, "FluidVorticity");
+            fluidVelocityDeltas = CreateBuffer(capacity, 16, "FluidVelocityDeltas");
+            fluidBoundary = CreateBuffer(capacity, 16, "FluidBoundary");
             grid = new NeighborGrid(capacity);
 
             // GPU memory starts undefined. Clear what kernels may read before a particle is written.
@@ -152,6 +188,12 @@ namespace UnifiedSolver
             velocities.SetData(zeros4);
             restPositions.SetData(zeros4);
             externalDeltaV.SetData(zeros4);
+            fluidNormals.SetData(zeros4);
+            fluidVorticity.SetData(zeros4);
+            fluidVelocityDeltas.SetData(zeros4);
+            fluidBoundary.SetData(zeros4);
+            fluidDensities.SetData(new float[capacity]);
+            fluidLambdas.SetData(new float[capacity]);
             phases.SetData(new int[capacity]);
             deltas.SetData(new int[capacity * 4]);
             displacements.SetData(new Vector4[capacity]);
@@ -191,6 +233,22 @@ namespace UnifiedSolver
 
         /// <summary>Number of shape-matched bodies.</summary>
         public int BodyCount => shapeMatching.Count;
+
+        /// <summary>Number of allocated particles with the <see cref="ParticlePhase.Fluid"/> flag, as written.</summary>
+        public int FluidParticleCount => fluidCount;
+
+        public int DrainCount => drains.Count;
+
+        /// <summary>
+        /// Raised with the slots of fluid particles that entered a drain (see <see cref="SetDrains"/>). Drains act on
+        /// the GPU and are read back asynchronously, so this arrives one or a few frames later (or immediately after
+        /// <see cref="ProcessDrainedParticles"/>). Until then, and until their owner frees them, drained particles
+        /// stay allocated but are parked: kinematic, hidden and no longer fluid, far away from everything. Only
+        /// slots that still hold the drained particle are reported: a slot that was written or freed since is not.
+        /// The owner of the particles frees them; <see cref="SolverFluid"/> and <see cref="SolverFluidEmitter"/> do
+        /// this for theirs.
+        /// </summary>
+        public event Action<IReadOnlyList<int>> ParticlesDrained;
 
         /// <summary>
         /// Raised when broken distance constraints have been removed, with their ids. Breaks happen on the GPU and
@@ -264,6 +322,12 @@ namespace UnifiedSolver
             foreach (int slot in slots)
             {
                 kinematic[slot] = false;
+                writeEpochs[slot] = drains.Epoch;
+                if (fluid[slot])
+                {
+                    fluid[slot] = false;
+                    fluidCount--;
+                }
                 if (restPositionsCpu[slot].w != 0f)
                 {
                     restPositionsCpu[slot] = Vector4.zero;
@@ -443,12 +507,20 @@ namespace UnifiedSolver
 
             for (int i = 0; i < n; i++)
             {
+                int slot = slots[i];
                 bool isKinematic = states[i].inverseMass == 0f;
-                if (kinematic[slots[i]] != isKinematic)
+                if (kinematic[slot] != isKinematic)
                 {
-                    kinematic[slots[i]] = isKinematic;
+                    kinematic[slot] = isKinematic;
                     distanceConstraints.MarkColoringDirty();
                 }
+                bool isFluid = (states[i].phase & ParticlePhase.Fluid) != 0;
+                if (fluid[slot] != isFluid)
+                {
+                    fluid[slot] = isFluid;
+                    fluidCount += isFluid ? 1 : -1;
+                }
+                writeEpochs[slot] = drains.Epoch;
             }
 
             EnsureWriteCapacity(n);
@@ -546,6 +618,41 @@ namespace UnifiedSolver
             colliders.Set(shapes);
         }
 
+        /// <summary>
+        /// Replaces the drains: boxes in solver space that take the fluid particles entering them out of the
+        /// simulation, checked once per simulated frame. See <see cref="ParticlesDrained"/>.
+        /// </summary>
+        public void SetDrains(ReadOnlySpan<SolverDrainShape> shapes)
+        {
+            ThrowIfDisposed();
+            drains.Set(shapes);
+        }
+
+        /// <summary>
+        /// Waits for the read back of all drained particles so far and raises <see cref="ParticlesDrained"/>.
+        /// Simulate does this without waiting; tests call it to be exact.
+        /// </summary>
+        public void ProcessDrainedParticles()
+        {
+            ThrowIfDisposed();
+            ProcessDrained(wait: true);
+        }
+
+        /// <summary>
+        /// Reads the density of every slot after the last step back from the GPU, as a fraction of the rest density:
+        /// the value the density constraint of a fluid particle saw in the last iteration (0 for other particles).
+        /// Synchronous and slow: for tests and tools.
+        /// </summary>
+        public void ReadFluidDensities(float[] destination)
+        {
+            ThrowIfDisposed();
+            if (destination == null)
+                throw new ArgumentNullException(nameof(destination));
+            if (destination.Length < ParticleCapacity)
+                throw new ArgumentException("destination is smaller than the particle capacity", nameof(destination));
+            fluidDensities.GetData(destination, 0, 0, ParticleCapacity);
+        }
+
         /// <summary>False once a constraint was removed, also by breaking (after the break was read back).</summary>
         public bool ContainsDistanceConstraint(int id)
         {
@@ -596,6 +703,13 @@ namespace UnifiedSolver
             writeStates?.Release();
             restPositions.Release();
             externalDeltaV.Release();
+            fluidDensities.Release();
+            fluidLambdas.Release();
+            fluidNormals.Release();
+            fluidVorticity.Release();
+            fluidVelocityDeltas.Release();
+            fluidBoundary.Release();
+            drains.Dispose();
             distanceConstraints.Dispose();
             triangleMeshes.Dispose();
             shapeMatching.Dispose();
@@ -607,10 +721,12 @@ namespace UnifiedSolver
         {
             stopwatch.Restart();
             distanceConstraints.ProcessBrokenReadbacks(wait: false);
+            ProcessDrained(wait: false);
             commands.Clear();
 
             bool recorded = RecordUploads(commands);
             bool readBroken = steps > 0 && distanceConstraints.HasBreakable;
+            bool drain = steps > 0 && drains.Count > 0 && fluidCount > 0 && activeCount > 0;
             if (steps > 0)
             {
                 colliders.RecordUpload(commands);
@@ -619,6 +735,8 @@ namespace UnifiedSolver
                 BindStepBuffers(commands);
                 for (int i = 0; i < steps; i++)
                     RecordStep(commands, i, steps);
+                if (drain)
+                    RecordDrains(commands);
                 RecordNormals(commands);
                 recorded = true;
             }
@@ -634,6 +752,8 @@ namespace UnifiedSolver
             shapeMatching.ReleaseRetiredBuffers();
             if (readBroken)
                 distanceConstraints.RequestBrokenReadback();
+            if (drain)
+                drains.RequestReadback();
             stopwatch.Stop();
 
             stats.StepsLastFrame = steps;
@@ -716,6 +836,18 @@ namespace UnifiedSolver
             BindTriangleBuffers(cmd, volumeSolveKernel);
             BindTriangleBuffers(cmd, volumeApplyKernel);
 
+            if (fluidCount > 0)
+            {
+                foreach (int k in new[]
+                         {
+                             fluidLambdasKernel, fluidDeltasKernel, fluidVorticityNormalsKernel,
+                             fluidVelocityDeltasKernel, applyFluidVelocitiesKernel,
+                         })
+                {
+                    BindFluidBuffers(cmd, k);
+                }
+            }
+
             ComputeShader m = shapeMatchingKernels;
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.Positions, positions);
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.Bodies, shapeMatching.Bodies);
@@ -724,6 +856,116 @@ namespace UnifiedSolver
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.BodyDeviations, shapeMatching.Deviations);
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.BodyStates, shapeMatching.States);
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.BodyContacts, shapeMatching.BodyContacts);
+        }
+
+        void BindFluidBuffers(CommandBuffer cmd, int kernel)
+        {
+            ComputeShader f = fluidKernels;
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.Positions, positions);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.PrevPositions, prevPositions);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.Predicted, predicted);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.Velocities, velocities);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.Phases, phases);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.ActiveSlots, activeSlots);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.Neighbors, grid.Neighbors);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.NeighborCounts, grid.NeighborCounts);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.FluidDensities, fluidDensities);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.FluidLambdas, fluidLambdas);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.Displacements, displacements);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.FluidNormals, fluidNormals);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.FluidVorticity, fluidVorticity);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.FluidVelocityDeltas, fluidVelocityDeltas);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.FluidBoundary, fluidBoundary);
+            if (kernel == fluidLambdasKernel)
+            {
+                // The shapes count in the density (ShapesDensity in Fluids.compute).
+                cmd.SetComputeBufferParam(f, kernel, ShaderIds.Colliders, colliders.ColliderBuffer);
+                cmd.SetComputeBufferParam(f, kernel, ShaderIds.SdfInfos, colliders.SdfInfoBuffer);
+                cmd.SetComputeBufferParam(f, kernel, ShaderIds.SdfValues, colliders.SdfValueBuffer);
+            }
+        }
+
+        // Once per simulated frame, after the steps: fluid particles inside a drain are parked and listed for the
+        // read back (DrainParticles in Fluids.compute).
+        void RecordDrains(CommandBuffer cmd)
+        {
+            drains.RecordBeginPass(cmd);
+            BindFluidBuffers(cmd, drainKernel);
+            cmd.SetComputeBufferParam(fluidKernels, drainKernel, ShaderIds.Drains, drains.DrainBuffer);
+            cmd.SetComputeBufferParam(fluidKernels, drainKernel, ShaderIds.DrainedList, drains.DrainedList);
+            cmd.SetComputeIntParam(fluidKernels, ShaderIds.DrainCount, drains.Count);
+            cmd.SetComputeIntParam(fluidKernels, ShaderIds.DrainedListCapacity, DrainSet.ListCapacity);
+            cmd.SetComputeIntParam(fluidKernels, ShaderIds.ActiveCount, activeCount);
+            // Parked particles get cells of their own: farther apart than any search radius.
+            cmd.SetComputeFloatParam(fluidKernels, ShaderIds.ParkSpacing,
+                2f * Mathf.Max(settings.ContactSearchRadius, settings.FluidSearchRadius));
+            cmd.DispatchCompute(fluidKernels, drainKernel, SolverShaders.GroupCount(activeCount), 1, 1);
+        }
+
+        // Hands the drained particles of finished read backs to the owners. A slot counts only if it was neither
+        // written nor freed after the drain pass that found it was recorded: every write and free stamps the slot
+        // with the number of passes recorded so far, and the pass of epoch e was the e-th.
+        void ProcessDrained(bool wait)
+        {
+            if (!drains.HasPendingReadbacks)
+                return;
+            drainedSlots.Clear();
+            drains.ProcessReadbacks(wait, (slot, epoch) =>
+            {
+                if (allocator.IsAllocated(slot) && writeEpochs[slot] < epoch)
+                {
+                    // Reported once: the stamp now marks it as handled.
+                    writeEpochs[slot] = int.MaxValue;
+                    drainedSlots.Add(slot);
+                }
+            });
+            if (drainedSlots.Count > 0)
+                ParticlesDrained?.Invoke(drainedSlots);
+        }
+
+        // Rest density and reference gradient sum of the fluid for the current particle radius (FluidKernels).
+        void UpdateFluidConstants()
+        {
+            if (fluidConstantsRadius == settings.particleRadius)
+                return;
+            fluidConstantsRadius = settings.particleRadius;
+            double h = settings.FluidKernelRadius;
+            double spacing = 2.0 * settings.particleRadius;
+            fluidRestDensity = FluidKernels.RestDensity(h, spacing);
+            fluidGradientSum = FluidKernels.ReferenceGradientSum(h, spacing) / (fluidRestDensity * fluidRestDensity);
+        }
+
+        // Uniforms of the fluid kernels for one step.
+        void SetFluidParameters(CommandBuffer cmd, float substepDt)
+        {
+            UpdateFluidConstants();
+            ComputeShader f = fluidKernels;
+            double h = settings.FluidKernelRadius;
+            cmd.SetComputeIntParam(f, ShaderIds.ActiveCount, activeCount);
+            cmd.SetComputeFloatParam(f, ShaderIds.KernelRadius, (float)h);
+            cmd.SetComputeFloatParam(f, ShaderIds.Poly6Coefficient, (float)(315.0 / (64.0 * Math.PI * h * h * h)));
+            cmd.SetComputeFloatParam(f, ShaderIds.SpikyCoefficient, (float)(45.0 / (Math.PI * h * h * h * h)));
+            cmd.SetComputeFloatParam(f, ShaderIds.InvRestDensity, (float)(1.0 / fluidRestDensity));
+            cmd.SetComputeFloatParam(f, ShaderIds.SolidWeight, settings.solidPressure);
+            cmd.SetComputeFloatParam(f, ShaderIds.Regularization, (float)(settings.fluidRelaxation * fluidGradientSum));
+            cmd.SetComputeFloatParam(f, ShaderIds.ArtificialPressureScale,
+                (float)(settings.artificialPressure / fluidGradientSum));
+            cmd.SetComputeFloatParam(f, ShaderIds.InvArtificialPressureW,
+                (float)(1.0 / FluidKernels.Poly6(ArtificialPressureDistance * h, h)));
+            // XSPH viscosity c is given per 1/60 s; the blend of one substep compounds to it.
+            float blend = 1f - Mathf.Pow(1f - settings.fluidViscosity, substepDt * 60f);
+            cmd.SetComputeFloatParam(f, ShaderIds.ViscosityBlend, blend);
+            cmd.SetComputeFloatParam(f, ShaderIds.Vorticity, settings.vorticityConfinement);
+            cmd.SetComputeFloatParam(f, ShaderIds.SurfaceTension, settings.surfaceTension);
+            cmd.SetComputeFloatParam(f, ShaderIds.Adhesion, settings.adhesion);
+            cmd.SetComputeFloatParam(f, ShaderIds.SubstepDt, substepDt);
+            double spacing = 2.0 * settings.particleRadius;
+            cmd.SetComputeFloatParam(f, ShaderIds.RestSpacing, (float)spacing);
+            cmd.SetComputeFloatParam(f, ShaderIds.BoundaryCoefficient,
+                (float)FluidKernels.BoundaryLayerCoefficient(h, spacing));
+            cmd.SetComputeIntParam(f, ShaderIds.ColliderCount, colliders.Count);
+            cmd.SetComputeIntParam(f, ShaderIds.GroundEnabled, settings.groundPlane ? 1 : 0);
+            cmd.SetComputeVectorParam(f, ShaderIds.GroundPlane, new Vector4(0f, 1f, 0f, 0f));
         }
 
         void BindTriangleBuffers(CommandBuffer cmd, int kernel)
@@ -778,6 +1020,7 @@ namespace UnifiedSolver
                 cmd.SetComputeBufferParam(contactKernels, k, ShaderIds.Positions, positions);
                 cmd.SetComputeBufferParam(contactKernels, k, ShaderIds.PrevPositions, prevPositions);
                 cmd.SetComputeBufferParam(contactKernels, k, ShaderIds.ActiveSlots, activeSlots);
+                cmd.SetComputeBufferParam(contactKernels, k, ShaderIds.Phases, phases);
                 cmd.SetComputeBufferParam(contactKernels, k, ShaderIds.Neighbors, grid.Neighbors);
                 cmd.SetComputeBufferParam(contactKernels, k, ShaderIds.NeighborCounts, grid.NeighborCounts);
                 cmd.SetComputeBufferParam(contactKernels, k, ShaderIds.ParticleSdf, shapeMatching.ParticleSdf);
@@ -797,6 +1040,7 @@ namespace UnifiedSolver
                 cmd.SetComputeBufferParam(colliderKernels, k, ShaderIds.Positions, positions);
                 cmd.SetComputeBufferParam(colliderKernels, k, ShaderIds.PrevPositions, prevPositions);
                 cmd.SetComputeBufferParam(colliderKernels, k, ShaderIds.ActiveSlots, activeSlots);
+                cmd.SetComputeBufferParam(colliderKernels, k, ShaderIds.Phases, phases);
                 cmd.SetComputeBufferParam(colliderKernels, k, ShaderIds.Colliders, colliders.ColliderBuffer);
                 cmd.SetComputeBufferParam(colliderKernels, k, ShaderIds.SdfInfos, colliders.SdfInfoBuffer);
                 cmd.SetComputeBufferParam(colliderKernels, k, ShaderIds.SdfValues, colliders.SdfValueBuffer);
@@ -838,9 +1082,12 @@ namespace UnifiedSolver
             // Neighbour lists are built once per step from the positions at its start. The search radius adds a
             // margin to the contact distance 2r, so pairs that approach each other during the step are already
             // listed (Flex §9, Small Steps §4.2). Contacts themselves are evaluated in every substep.
+            // Pairs with a fluid particle are listed out to its kernel radius plus the margin.
+            bool fluids = fluidCount > 0;
             cmd.BeginSample(SolverProfiling.CollisionDetection);
             grid.RecordBuild(cmd, positions, phases, restPositions, activeSlots, activeCount,
-                settings.ContactSearchRadius, RestFilterFactor * 2f * settings.particleRadius);
+                settings.ContactSearchRadius, fluids ? settings.FluidSearchRadius : 0f,
+                RestFilterFactor * 2f * settings.particleRadius);
             cmd.EndSample(SolverProfiling.CollisionDetection);
 
             if (activeCount > 0)
@@ -898,6 +1145,10 @@ namespace UnifiedSolver
                 // Zero that the shader compiler cannot see, see ShapeMatching.compute.
                 cmd.SetComputeIntParam(shapeMatchingKernels, ShaderIds.OpaqueZero, 0);
                 cmd.SetComputeFloatParam(shapeMatchingKernels, ShaderIds.SubstepDt, h);
+                if (fluids)
+                    SetFluidParameters(cmd, h);
+                bool fluidNormalsOrVorticity = settings.surfaceTension > 0f || settings.vorticityConfinement > 0f;
+                bool fluidForces = fluidNormalsOrVorticity || settings.fluidViscosity > 0f || settings.adhesion > 0f;
 
                 cmd.BeginSample(SolverProfiling.Substeps);
                 for (int substep = 0; substep < settings.substeps; substep++)
@@ -914,6 +1165,11 @@ namespace UnifiedSolver
                     cmd.SetComputeFloatParam(colliderKernels, ShaderIds.ColliderT0, substepInFrame / substepsInFrame);
                     cmd.SetComputeFloatParam(colliderKernels, ShaderIds.ColliderT1,
                         (substepInFrame + 1) / substepsInFrame);
+                    if (fluids)
+                    {
+                        cmd.SetComputeFloatParam(fluidKernels, ShaderIds.ColliderT1,
+                            (substepInFrame + 1) / substepsInFrame);
+                    }
 
                     for (int iteration = 0; iteration < settings.iterations; iteration++)
                     {
@@ -923,6 +1179,16 @@ namespace UnifiedSolver
 
                         if (volumes)
                             RecordVolumeConstraints(cmd, iteration);
+
+                        // Density constraints of the fluid (PBF Alg. 1, lines 9-19): lambdas, then the corrections
+                        // of all particles from them, applied together (Jacobi). Before the contacts, so contacts
+                        // with solids, shapes and the ground have the last word.
+                        if (fluids)
+                        {
+                            cmd.DispatchCompute(fluidKernels, fluidLambdasKernel, particleGroups, 1, 1);
+                            cmd.DispatchCompute(fluidKernels, fluidDeltasKernel, particleGroups, 1, 1);
+                            cmd.DispatchCompute(particleKernels, applyDisplacementsKernel, particleGroups, 1, 1);
+                        }
 
                         // With bodies, the contacts of every body are counted first, for the mass splitting.
                         if (bodies)
@@ -955,6 +1221,18 @@ namespace UnifiedSolver
                     }
 
                     cmd.DispatchCompute(particleKernels, updateVelocitiesKernel, particleGroups, 1, 1);
+
+                    // Velocity forces of the fluid after the velocity update (PBF Alg. 1, lines 20-22): XSPH
+                    // viscosity, vorticity confinement, surface tension and adhesion (Akinci et al. 2013).
+                    if (fluids && fluidForces)
+                    {
+                        if (fluidNormalsOrVorticity)
+                        {
+                            cmd.DispatchCompute(fluidKernels, fluidVorticityNormalsKernel, particleGroups, 1, 1);
+                        }
+                        cmd.DispatchCompute(fluidKernels, fluidVelocityDeltasKernel, particleGroups, 1, 1);
+                        cmd.DispatchCompute(fluidKernels, applyFluidVelocitiesKernel, particleGroups, 1, 1);
+                    }
                 }
                 cmd.EndSample(SolverProfiling.Substeps);
             }
@@ -1019,6 +1297,9 @@ namespace UnifiedSolver
         // Particles of one group whose rest positions are closer than this times 2r never collide. Slightly above 1
         // so that mesh neighbours spaced exactly 2r apart are filtered despite rounding.
         const float RestFilterFactor = 1.1f;
+
+        // |dq| of the artificial pressure in kernel radii (PBF Eq. 13 suggests 0.1 h to 0.3 h).
+        const double ArtificialPressureDistance = 0.2;
 
         static GraphicsBuffer CreateBuffer(int count, int stride, string name) =>
             new(GraphicsBuffer.Target.Structured, count, stride) { name = "UnifiedSolver." + name };

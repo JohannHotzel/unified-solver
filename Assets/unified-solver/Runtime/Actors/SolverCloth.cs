@@ -38,6 +38,8 @@ namespace UnifiedSolver
 
         ClothInstance instance;
         SolverMeshDrawer drawer;
+        int[] sourceTriangles;     // index list of the source mesh, for the drawer
+        bool[] sourceTorn;         // per source triangle: removed by a tear
         Mesh defaultMesh;
         Matrix4x4 meshToSolver;
         Bounds solverBounds;
@@ -130,7 +132,10 @@ namespace UnifiedSolver
                 for (int v = 0; v < vertexSlots.Length; v++)
                     vertexSlots[v] = instance.Slots[vertexToParticle[v]];
                 drawer = new SolverMeshDrawer($"UnifiedSolver.Cloth.{name}", CullMode.Off);
-                drawer.SetCloth(vertexSlots, source.uv, source.triangles);
+                sourceTriangles = source.triangles;
+                sourceTorn = new bool[sourceTriangles.Length / 3];
+                drawer.SetCloth(vertexSlots, source.uv, sourceTriangles);
+                instance.Torn += OnTorn;
                 solverBounds = CullingBounds(instance, pinned.Count > 0);
             }
             catch (Exception e) when (e is ArgumentException or InvalidOperationException)
@@ -138,6 +143,23 @@ namespace UnifiedSolver
                 Debug.LogError($"SolverCloth '{name}' could not be created: {e.Message}", this);
                 Release();
             }
+        }
+
+        // Drops the triangles of torn edges from the drawn mesh.
+        void OnTorn(IReadOnlyList<int> removed)
+        {
+            foreach (int t in removed)
+                sourceTorn[instance.Topology.TriangleSources[t]] = true;
+            var indices = new List<int>(sourceTriangles.Length);
+            for (int t = 0; t < sourceTorn.Length; t++)
+            {
+                if (sourceTorn[t])
+                    continue;
+                indices.Add(sourceTriangles[3 * t]);
+                indices.Add(sourceTriangles[3 * t + 1]);
+                indices.Add(sourceTriangles[3 * t + 2]);
+            }
+            drawer.SetIndices(indices.ToArray(), indices.Count);
         }
 
         void Release()
@@ -163,7 +185,8 @@ namespace UnifiedSolver
 
             drawer.UpdateCloth(core);
             Bounds world = RenderingUtility.TransformBounds(solver.transform.localToWorldMatrix, solverBounds);
-            drawer.Draw(solver.transform, style, world, gameObject.layer, 0, drawer.IndexCount);
+            if (drawer.IndexCount > 0)
+                drawer.Draw(solver.transform, style, world, gameObject.layer, 0, drawer.IndexCount);
         }
 
         Matrix4x4 MeshToSolver() => solver.transform.worldToLocalMatrix * transform.localToWorldMatrix;

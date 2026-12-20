@@ -4,14 +4,23 @@ using UnityEngine.Rendering;
 namespace UnifiedSolver.Rendering
 {
     /// <summary>
-    /// Draws every active particle of the solver on this GameObject as a lit sphere. One instanced draw call reads
-    /// positions straight from the solver buffers, so nothing is read back to the CPU.
+    /// Draws the active particles of the solver on this GameObject as lit spheres, fluid in its own colour. One
+    /// instanced draw call reads positions straight from the solver buffers, so nothing is read back to the CPU.
     /// </summary>
     [DisallowMultipleComponent]
     [RequireComponent(typeof(Solver))]
     [AddComponentMenu("Unified Solver/Particle Renderer")]
     public sealed class ParticleRenderer : MonoBehaviour
     {
+        /// <summary>Which particles are drawn.</summary>
+        public enum Filter
+        {
+            All,
+            /// <summary>Only fluid particles, for example when bodies and cloth draw themselves as meshes.</summary>
+            FluidOnly,
+            AllButFluid,
+        }
+
         [SerializeField]
         Color color = Color.white;
 
@@ -19,9 +28,16 @@ namespace UnifiedSolver.Rendering
         [SerializeField]
         Color kinematicColor = new(0.15f, 0.15f, 0.15f);
 
-        [Tooltip("Tint every particle group with its own colour.")]
+        [Tooltip("Colour of fluid particles.")]
+        [SerializeField]
+        Color fluidColor = new(0.2f, 0.5f, 1f);
+
+        [Tooltip("Tint every particle group with its own colour (fluid too, which tells phases apart).")]
         [SerializeField]
         bool colorByGroup = true;
+
+        [SerializeField]
+        Filter filter = Filter.All;
 
         [Tooltip("Segments around a sphere. Higher looks rounder and costs more vertices per particle.")]
         [Range(6, 32)]
@@ -38,6 +54,24 @@ namespace UnifiedSolver.Rendering
             "cover the whole simulation.")]
         [SerializeField]
         Bounds bounds = new(Vector3.zero, Vector3.one * 200f);
+
+        public Color FluidColor
+        {
+            get => fluidColor;
+            set => fluidColor = value;
+        }
+
+        public bool ColorByGroup
+        {
+            get => colorByGroup;
+            set => colorByGroup = value;
+        }
+
+        public Filter ParticleFilter
+        {
+            get => filter;
+            set => filter = value;
+        }
 
         Solver solver;
         Material material;
@@ -79,7 +113,9 @@ namespace UnifiedSolver.Rendering
 
             material.SetColor(ShaderIds.BaseColor, color);
             material.SetColor(ShaderIds.KinematicColor, kinematicColor);
+            material.SetColor(ShaderIds.FluidColor, fluidColor);
             material.SetFloat(ShaderIds.ColorByGroup, colorByGroup ? 1f : 0f);
+            material.SetFloat(ShaderIds.ParticleFilter, (float)filter);
 
             properties.SetBuffer(ShaderIds.Positions, core.PositionBuffer);
             properties.SetBuffer(ShaderIds.Phases, core.PhaseBuffer);

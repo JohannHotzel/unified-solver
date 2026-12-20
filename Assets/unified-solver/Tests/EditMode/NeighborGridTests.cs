@@ -10,6 +10,7 @@ namespace UnifiedSolver.Tests
     {
         const int Capacity = 4096;
         const float SearchRadius = 0.125f;
+        const float FluidSearchRadius = 0.16f;
 
         [SetUp]
         public void RequireComputeShaders() => SolverTestUtility.RequireComputeShaders();
@@ -17,7 +18,14 @@ namespace UnifiedSolver.Tests
         // Two dense clusters: one around the origin, one thousands of metres away at negative coordinates. The grid
         // has no bounds, so both must be handled the same way. Slots are sparse, phases and masses mixed.
         [Test]
-        public void NeighborLists_MatchBruteForce()
+        public void NeighborLists_MatchBruteForce() => CompareWithBruteForce(0f, 0f);
+
+        // The same with a third of the particles fluid: pairs with a fluid particle are listed out to the larger
+        // fluid radius, and fluid particles of one group are neighbours although they do not collide.
+        [Test]
+        public void NeighborLists_WithFluid_MatchBruteForce() => CompareWithBruteForce(1f / 3f, FluidSearchRadius);
+
+        static void CompareWithBruteForce(float fluidFraction, float fluidSearchRadius)
         {
             var random = new System.Random(3);
             var positions = new Vector4[Capacity];
@@ -32,6 +40,8 @@ namespace UnifiedSolver.Tests
                 var p = center + new Vector3(Range(random, 0.8f), Range(random, 0.8f), Range(random, 0.8f));
                 float inverseMass = random.NextDouble() < 0.1 ? 0f : 1f;
                 int flags = random.NextDouble() < 0.5 ? ParticlePhase.SelfCollide : 0;
+                if (random.NextDouble() < fluidFraction)
+                    flags |= ParticlePhase.Fluid;
                 positions[slot] = new Vector4(p.x, p.y, p.z, inverseMass);
                 phases[slot] = ParticlePhase.Make(random.Next(0, 3), flags);
                 active.Add(slot);
@@ -42,7 +52,7 @@ namespace UnifiedSolver.Tests
                     positions[slot] = Vector4.zero;  // inactive slots sit inside the first cluster
             }
 
-            (uint[] neighbors, uint[] counts) = BuildOnGpu(positions, phases, active.ToArray());
+            (uint[] neighbors, uint[] counts) = BuildOnGpu(positions, phases, active.ToArray(), fluidSearchRadius);
 
             int pairs = 0;
             int maxCount = 0;
@@ -56,13 +66,13 @@ namespace UnifiedSolver.Tests
                 {
                     int j = (int)neighbors[i * NeighborGrid.MaxNeighbors + k];
                     Assert.That(found.Add(j), Is.True, $"slot {j} listed twice for slot {i}");
-                    Assert.That(Expected(positions, phases, i, j, 1.0001f), Is.True,
+                    Assert.That(Expected(positions, phases, i, j, 1.0001f, fluidSearchRadius), Is.True,
                         $"slot {j} is no neighbour of slot {i}");
                 }
 
                 foreach (int j in active)
                 {
-                    if (j != i && Expected(positions, phases, i, j, 0.9999f))
+                    if (j != i && Expected(positions, phases, i, j, 0.9999f, fluidSearchRadius))
                         Assert.That(found.Contains(j), Is.True, $"slot {j} missing from the list of slot {i}");
                 }
 
@@ -88,28 +98,33 @@ namespace UnifiedSolver.Tests
                 active[i] = i;
             }
 
-            (_, uint[] counts) = BuildOnGpu(positions, phases, active);
+            (_, uint[] counts) = BuildOnGpu(positions, phases, active, 0f);
 
             for (int i = 0; i < crowd; i++)
                 Assert.That(counts[i], Is.EqualTo(crowd - 1));
         }
 
-        // Pair rule of BuildNeighbors with the squared search radius scaled by `scale`: inside the radius, not both
-        // kinematic, and phases that collide (different groups, or both self-colliding).
-        static bool Expected(Vector4[] positions, int[] phases, int i, int j, float scale)
+        // Pair rule of BuildNeighbors with the squared search radius scaled by `scale`: inside the radius (the fluid
+        // radius if one of them is fluid), not both kinematic, and phases that interact (different groups, both
+        // self-colliding, or both fluid).
+        static bool Expected(Vector4[] positions, int[] phases, int i, int j, float scale, float fluidSearchRadius)
         {
+            bool fluidI = ParticlePhase.HasFlags(phases[i], ParticlePhase.Fluid);
+            bool fluidJ = ParticlePhase.HasFlags(phases[j], ParticlePhase.Fluid);
+            float radius = fluidI || fluidJ ? fluidSearchRadius : SearchRadius;
             Vector3 d = (Vector3)positions[i] - (Vector3)positions[j];
-            if (d.sqrMagnitude >= SearchRadius * SearchRadius * scale)
+            if (d.sqrMagnitude >= radius * radius * scale)
                 return false;
             if (positions[i].w <= 0f && positions[j].w <= 0f)
                 return false;
             bool differentGroups = ParticlePhase.Group(phases[i]) != ParticlePhase.Group(phases[j]);
             bool bothSelfCollide = ParticlePhase.HasFlags(phases[i], ParticlePhase.SelfCollide) &&
                 ParticlePhase.HasFlags(phases[j], ParticlePhase.SelfCollide);
-            return differentGroups || bothSelfCollide;
+            return differentGroups || bothSelfCollide || (fluidI && fluidJ);
         }
 
-        static (uint[] neighbors, uint[] counts) BuildOnGpu(Vector4[] positions, int[] phases, int[] active)
+        static (uint[] neighbors, uint[] counts) BuildOnGpu(Vector4[] positions, int[] phases, int[] active,
+            float fluidSearchRadius)
         {
             var positionBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, 16);
             var phaseBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Capacity, sizeof(int));
@@ -124,7 +139,7 @@ namespace UnifiedSolver.Tests
                 activeBuffer.SetData(active);
                 restBuffer.SetData(new Vector4[Capacity]);
                 grid.RecordBuild(cmd, positionBuffer, phaseBuffer, restBuffer, activeBuffer, active.Length,
-                    SearchRadius, 0f);
+                    SearchRadius, fluidSearchRadius, 0f);
                 Graphics.ExecuteCommandBuffer(cmd);
 
                 var neighbors = new uint[Capacity * NeighborGrid.MaxNeighbors];

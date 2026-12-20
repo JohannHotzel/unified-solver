@@ -22,6 +22,9 @@ namespace UnifiedSolver
         /// <summary>Particle indices, three per triangle. Degenerate triangles are dropped.</summary>
         public int[] Triangles { get; private set; }
 
+        /// <summary>For every triangle, the index of the source mesh triangle it came from.</summary>
+        public int[] TriangleSources { get; private set; }
+
         /// <summary>For every vertex of the source mesh, the particle it was welded into.</summary>
         public int[] VertexToParticle { get; private set; }
 
@@ -29,6 +32,12 @@ namespace UnifiedSolver
 
         /// <summary>Pairs of vertices opposite an edge shared by two triangles.</summary>
         public Vector2Int[] BendPairs { get; private set; }
+
+        /// <summary>For every edge, the triangles on either side of it (-1 where there is none).</summary>
+        public Vector2Int[] EdgeTriangles { get; private set; }
+
+        /// <summary>For every edge, the index of the bending pair across it in <see cref="BendPairs"/>, or -1.</summary>
+        public int[] EdgeBendPairs { get; private set; }
 
         public int ParticleCount => Positions.Length;
 
@@ -83,6 +92,7 @@ namespace UnifiedSolver
             Positions = positions.ToArray();
 
             var triangles = new List<int>(sourceTriangles.Length);
+            var sources = new List<int>(sourceTriangles.Length / 3);
             Areas = new float[Positions.Length];
             for (int t = 0; t < sourceTriangles.Length; t += 3)
             {
@@ -94,18 +104,21 @@ namespace UnifiedSolver
                 triangles.Add(a);
                 triangles.Add(b);
                 triangles.Add(c);
+                sources.Add(t / 3);
                 float third = Vector3.Cross(Positions[b] - Positions[a], Positions[c] - Positions[a]).magnitude / 6f;
                 Areas[a] += third;
                 Areas[b] += third;
                 Areas[c] += third;
             }
             Triangles = triangles.ToArray();
+            TriangleSources = sources.ToArray();
         }
 
         void BuildEdges()
         {
-            // Opposite vertices per undirected edge; an edge between two triangles yields a bending pair.
-            var opposite = new Dictionary<long, (int first, int second, int count)>();
+            // Opposite vertices and triangles per undirected edge; an edge between two triangles yields a bending pair.
+            var opposite = new Dictionary<long, (int first, int second, int count, int firstTriangle,
+                int secondTriangle)>();
             for (int t = 0; t < Triangles.Length; t += 3)
             {
                 for (int k = 0; k < 3; k++)
@@ -115,24 +128,35 @@ namespace UnifiedSolver
                     int o = Triangles[t + (k + 2) % 3];
                     long key = EdgeKey(a, b);
                     opposite[key] = opposite.TryGetValue(key, out var entry)
-                        ? (entry.first, o, entry.count + 1)
-                        : (o, -1, 1);
+                        ? (entry.first, o, entry.count + 1, entry.firstTriangle, t / 3)
+                        : (o, -1, 1, t / 3, -1);
                 }
             }
 
             var edges = new List<Vector2Int>(opposite.Count);
             var bendPairs = new List<Vector2Int>();
+            var edgeTriangles = new List<Vector2Int>(opposite.Count);
+            var edgeBendPairs = new List<int>(opposite.Count);
             foreach (var pair in opposite)
             {
                 int a = (int)(pair.Key >> 32);
                 int b = (int)(pair.Key & 0xffffffff);
                 edges.Add(new Vector2Int(a, b));
                 var entry = pair.Value;
+                // An edge of more than two triangles (non-manifold) keeps the first two.
+                edgeTriangles.Add(new Vector2Int(entry.firstTriangle, entry.secondTriangle));
+                int bend = -1;
                 if (entry.count == 2 && entry.first != entry.second && !opposite.ContainsKey(EdgeKey(entry.first, entry.second)))
+                {
+                    bend = bendPairs.Count;
                     bendPairs.Add(new Vector2Int(entry.first, entry.second));
+                }
+                edgeBendPairs.Add(bend);
             }
             Edges = edges.ToArray();
             BendPairs = bendPairs.ToArray();
+            EdgeTriangles = edgeTriangles.ToArray();
+            EdgeBendPairs = edgeBendPairs.ToArray();
         }
 
         /// <summary>

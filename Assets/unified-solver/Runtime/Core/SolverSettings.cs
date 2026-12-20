@@ -18,7 +18,7 @@ namespace UnifiedSolver
         public const float MinRelaxation = 1f;
         public const float MaxRelaxation = 2f;
         public const int MaxStepsLimit = 8;
-        // Neighbour lists take 256 bytes per particle, so 1M particles already need 256 MB for them.
+        // Neighbour lists take 384 bytes per particle, so 1M particles already need 384 MB for them.
         public const int MaxParticleCapacity = 1 << 20;
         public const float MinParticleRadius = 1e-3f;
         public const float MaxParticleRadius = 1f;
@@ -27,6 +27,16 @@ namespace UnifiedSolver
         public const float MaxFriction = 2f;
         public const float MaxStackMassScale = 100f;
         public const float MaxDamping = 100f;
+        public const float MaxFluidViscosity = 1f;
+        public const float MaxVorticityConfinement = 100f;
+        public const float MaxSurfaceTension = 100f;
+        public const float MaxAdhesion = 100f;
+        public const float MaxArtificialPressure = 1f;
+        public const float MaxSolidPressure = 4f;
+        public const float MaxFluidRelaxation = 10f;
+
+        /// <summary>Kernel radius of the fluid in particle radii: h = 2 d for the rest spacing d = 2r (Akinci §4).</summary>
+        public const float FluidKernelRadiusFactor = 4f;
 
         public const float DefaultMaxDepenetrationSpeed = 1f;
 
@@ -105,11 +115,57 @@ namespace UnifiedSolver
         [Range(0f, MaxStackMassScale)]
         public float stackMassScale = 0f;
 
+        [Header("Fluids")]
+        [Tooltip("XSPH viscosity c (PBF Eq. 17): the fraction by which a fluid particle's velocity is blended " +
+            "towards that of its neighbours per 1/60 s, converted to the substep so it does not depend on the substep " +
+            "count. PBF uses 0.01.")]
+        [Range(0f, MaxFluidViscosity)]
+        public float fluidViscosity = 0.01f;
+
+        [Tooltip("Vorticity confinement ε in m/s (PBF Eq. 15–16): adds back swirling motion that the solver damps. " +
+            "It adds energy; 0 disables it.")]
+        [Range(0f, MaxVorticityConfinement)]
+        public float vorticityConfinement = 0f;
+
+        [Tooltip("Surface tension γ of Akinci et al. 2013 (Eq. 1–5): cohesion between particles of one fluid plus a " +
+            "term that minimises the surface area. The paper uses 1 for water at millimetre scale; at the scale of " +
+            "centimetre particles smaller values look like water. 0 disables it.")]
+        [Range(0f, MaxSurfaceTension)]
+        public float surfaceTension = 0f;
+
+        [Tooltip("Adhesion β of fluids to solid particles (Akinci et al. 2013, Eq. 6–7), acting on both. β ≈ γ is " +
+            "moderately hydrophilic, 0 lets the fluid run off.")]
+        [Range(0f, MaxAdhesion)]
+        public float adhesion = 0f;
+
+        [Tooltip("Artificial pressure k (PBF Eq. 13–14), a repulsion between close fluid particles against " +
+            "clustering. The unilateral density constraint and the surface tension already prevent clustering, so " +
+            "it is off by default; PBF uses 0.1.")]
+        [Range(0f, MaxArtificialPressure)]
+        public float artificialPressure = 0f;
+
+        [Tooltip("Weight s of solid particles in the fluid density (Flex Eq. 27). 1 for solids sampled at the fluid's " +
+            "spacing 2r; below 1 for denser samplings.")]
+        [Range(0f, MaxSolidPressure)]
+        public float solidPressure = 1f;
+
+        [Tooltip("Constraint force mixing ε of the density constraint (PBF Eq. 10–11), as a fraction of the " +
+            "denominator of a particle at rest density. It softens the constraint slightly and keeps the Jacobi " +
+            "iteration from overshooting.")]
+        [Range(0f, MaxFluidRelaxation)]
+        public float fluidRelaxation = 0.01f;
+
         /// <summary>Length of one substep in seconds.</summary>
         public float SubstepDeltaTime => timeStep / substeps;
 
         /// <summary>Distance below which two particles become contact candidates for a whole step.</summary>
         public float ContactSearchRadius => particleRadius * (2f + collisionMargin);
+
+        /// <summary>Kernel radius h of the fluid density and forces: 4r, twice the rest spacing (Akinci §4).</summary>
+        public float FluidKernelRadius => FluidKernelRadiusFactor * particleRadius;
+
+        /// <summary>Distance below which a pair with a fluid particle becomes a neighbour for a whole step.</summary>
+        public float FluidSearchRadius => particleRadius * (FluidKernelRadiusFactor + collisionMargin);
 
         /// <summary>Clamps all values into their valid ranges. NaN or infinity falls back to the default.</summary>
         public void Validate()
@@ -135,8 +191,18 @@ namespace UnifiedSolver
             staticFriction = float.IsNaN(staticFriction) ? 0.5f : Mathf.Clamp(staticFriction, 0f, MaxFriction);
             dynamicFriction = float.IsNaN(dynamicFriction) ? 0.4f : Mathf.Clamp(dynamicFriction, 0f, MaxFriction);
             stackMassScale = float.IsNaN(stackMassScale) ? 0f : Mathf.Clamp(stackMassScale, 0f, MaxStackMassScale);
+            fluidViscosity = Clamp(fluidViscosity, 0f, MaxFluidViscosity, 0.01f);
+            vorticityConfinement = Clamp(vorticityConfinement, 0f, MaxVorticityConfinement, 0f);
+            surfaceTension = Clamp(surfaceTension, 0f, MaxSurfaceTension, 0f);
+            adhesion = Clamp(adhesion, 0f, MaxAdhesion, 0f);
+            artificialPressure = Clamp(artificialPressure, 0f, MaxArtificialPressure, 0f);
+            solidPressure = Clamp(solidPressure, 0f, MaxSolidPressure, 1f);
+            fluidRelaxation = Clamp(fluidRelaxation, 0f, MaxFluidRelaxation, 0.01f);
         }
 
         static bool IsFinite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);
+
+        static float Clamp(float value, float min, float max, float fallback) =>
+            float.IsNaN(value) ? fallback : Mathf.Clamp(value, min, max);
     }
 }

@@ -186,11 +186,15 @@ float SolveConstraint(DistanceConstraint c, uint id, float lambda, float3 d, flo
     lambda += dLambda;
     float average = StoreLambda(c, id, lambda);
     float force = abs(lambda) / (_SubstepDt * _SubstepDt);
-    if (c.breakForce > 0.0 && _LastIteration != 0 && average > c.breakForce && force > c.breakForce &&
-        ClaimBreak(c))
+    // Nested, not joined with &&: HLSL evaluates both operands of &&, so ClaimBreak would run for every constraint
+    // of the group in every iteration and take the group's turn without breaking.
+    if (c.breakForce > 0.0 && _LastIteration != 0 && average > c.breakForce && force > c.breakForce)
     {
-        Break(id, c.generation);
-        dLambda = 0.0;
+        if (ClaimBreak(c))
+        {
+            Break(id, c.generation);
+            dLambda = 0.0;
+        }
     }
     return dLambda;
 }

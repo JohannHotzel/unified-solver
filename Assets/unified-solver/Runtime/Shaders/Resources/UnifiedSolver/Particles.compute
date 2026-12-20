@@ -169,7 +169,8 @@ void CollideGround(uint3 id : SV_DispatchThreadID)
     // push within the same substep and can be anchored at the start of the substep (compare FrictionAnchor).
     float3 contact = x.xyz - c * n;
     float3 motion = contact - xn;
-    float3 tangential = motion - dot(motion, n) * n;
+    // Fluid particles slide without friction.
+    float3 tangential = IsFluid(_Phases[slot]) ? 0.0 : motion - dot(motion, n) * n;
     float tangentialLength = length(tangential);
     float depth = -c;
     if (!IsBodyParticle(slot))

@@ -19,6 +19,7 @@ All papers are in [`Assets/unified-solver/Papers/`](Assets/unified-solver/Papers
 | **Tutorial** | `5_PBDTutorial2017-CourseNotes.pdf` | Bender, Müller & Macklin 2017, *A Survey on Position Based Dynamics* |
 | **Flex** | `6_flex.pdf` | Macklin et al. 2014, *Unified Particle Physics for Real-Time Applications* |
 | **Rotation** | `7_stablePolarDecomp.pdf` | Müller et al. 2016, *A Robust Method to Extract the Rotational Part of Deformations* |
+| **Akinci** | `8_Versatile Surface Tension.pdf` | Akinci, Akinci & Teschner 2013, *Versatile Surface Tension and Adhesion for SPH Fluids* |
 
 ## Design principles
 
@@ -492,27 +493,274 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 - **No rolling resistance** is modelled.
 - **Soft bodies sag by (N/K)·g·α** and need damping to settle in the sample.
 
-### Phase 6: Fluids (PBF) and fluid–solid coupling
+### Phase 6: Fluids (PBF) and fluid–solid coupling ⚠️ (buoyancy acceptance test fails intermittently)
 
-- Density constraint with Poly6 and Spiky kernels, solved in two passes (λ, then Δx) (PBF Eq. 1–12)
-- Further PBF building blocks:
-  - regularization ε (PBF Eq. 11)
+- [x] Density constraint (PBF Eq. 1–12) as one more constraint group (`Fluids.compute`): λ per fluid particle, then
+  Δx gathered per particle. The density and all gradients use the **Spiky kernel**, not PBF's Poly6 density with a
+  Spiky gradient (see notes); Poly6 weights XSPH and the artificial pressure. Kernel radius h = 4r, twice the rest
+  spacing (Akinci §4). The rest density is the Spiky sum over the cubic lattice of spacing 2r
+  (`FluidKernels.RestDensity`), so fluid created on that lattice starts exactly at rest.
+- [x] Further PBF building blocks:
+  - regularization ε (PBF Eq. 11), as a fraction of the denominator at rest density (`fluidRelaxation`)
   - unilateral density constraint (Flex Eq. 26)
-  - s_corr against clustering (PBF Eq. 13–14)
-  - XSPH viscosity (PBF Eq. 17)
-  - vorticity confinement (PBF Eq. 15–16)
-- Coupling with solids:
-  - solid particles contribute to the density with factor s (Flex Eq. 27)
-  - buoyancy from mass ratios (Flex §7.1.1)
-  - immiscible multi-phase fluids
-- Emitters and drains (use the dynamic allocation from principle 7)
-- ⚠️ Cohesion and surface tension (Akinci et al. 2013) are **not** covered by the papers here
+  - s_corr against clustering (PBF Eq. 13–14), scaled so it moves equal masses as in PBF and conserves momentum
+    between different masses; off by default
+  - XSPH viscosity (PBF Eq. 17), given per 1/60 s so it does not depend on the substep count
+  - vorticity confinement (PBF Eq. 15–16), off by default because it adds energy
+- [x] Surface tension and adhesion (Akinci et al. 2013): cohesion plus curvature (Eq. 1–5) between particles of one
+  fluid, adhesion (Eq. 6–7) between fluid and solid particles, acting on both. All forces are pairwise.
+- [x] Coupling with solids:
+  - solid particles count in the density with the factor s (Flex Eq. 27)
+  - mass-weighted updates (Flex Eq. 4–5, §7.1.1), so bodies float or sink by their density and fluids of different
+    densities layer
+  - immiscible phases by particle group (Flex §7.1)
+  - collision shapes and the ground count in the density as solid half-spaces sampled like the fluid
+    (`BoundaryDensity`, see notes)
+- [x] Neighbour search for fluids: pairs with a fluid particle use the larger radius 4r + margin, in the same lists,
+  built once per step. Candidates are checked against their cell, so hash collisions add no false neighbours, and a
+  crowded particle reports its true count.
+- [x] Emitters and drains (principle 7):
+  - `FluidEmitter` emits layers cut from the square lattice, 5 % wider than the rest spacing (see notes)
+  - drain boxes take fluid particles out on the GPU and park them; the CPU reads the list back asynchronously
+    and frees the slots (see notes)
+- [x] Cloth tearing (Flex Fig. 18): `ClothSettings.tearForce`. The edges of a cloth form one break group, so they
+  tear one at a time, at most one per time step. A torn edge removes the bending constraints and triangles beside
+  it, a torn closed cloth stops holding its volume (pressure 0), and tearable cloth gets no tethers.
+  `ClothInstance.Torn` reports the removed triangles, and `SolverCloth` drops them from the drawn mesh.
+- [x] Components:
+  - `SolverFluid` (**Unified Solver → Fluid**): fills a box, a ball or the inside of a baked distance field
+  - `SolverFluidEmitter` (**Unified Solver → Fluid Emitter**): a disc that emits along its forward axis, following
+    the solver's simulated time
+  - `SolverFluidDrain` (**Unified Solver → Fluid Drain**): a box that every solver uses
+  - `ParticleRenderer` draws fluid in its own colour and can draw all particles, only fluid, or all but fluid
+- [x] Sample scene `Samples/Scenes/06_Fluids.unity` (T tears the balloon, R rebuilds), in two solvers with the
+  configurations of the tests:
+  - **Tank solver** (240 steps per second × 10 iterations, r = 2.5 cm, γ = 0.05):
+    - a glass tank of 1.6 m × 0.8 m with water 0.35 m deep (3584 particles)
+    - a ball of water (251 particles) dropped into it
+    - boxes of 300, 650 and 2500 kg/m³
+    - a pipe pouring a stream (13 particles per layer, 1.5 m/s) into a sink with a drain
+  - **Balloon solver** (Flex Table 1: 3 substeps × 12 iterations per 1/60 s, γ = 0.05):
+    - the water balloon of the acceptance test, hanging from its knot over a basin of 1.6 m × 1.6 m × 0.45 m
+    - after 4 s, `FluidsSample` pulls its bottom down 0.2 m at 1 m/s, holds it, and lets go 2 s later
 
-**Acceptance:**
-- Dam break / bunny drop (PBF Fig. 3)
-- Buoyancy (Flex Fig. 12)
-- Rayleigh–Taylor instability (Flex Fig. 13)
-- Water balloons: cloth + fluid + tearing (Flex Fig. 18)
+**Acceptance** (bounds fixed before the first run unless stated otherwise):
+- [x] Ball of liquid dropped into a pool (PBF Fig. 3–4), `BallDrop_StaysIncompressible`.
+  - Setup: PBF's configuration (4 steps × 10 iterations per frame of 1/60 s). A pool of 24 × 24 × 8 particles in a
+    2.4 m box, and a ball of radius 0.6 m (739 particles) falling 0.7 m onto it, 120 frames.
+  - Bounds from PBF Fig. 4, measured on the density as the solver defines it (Spiky, with the ground and walls):
+
+    | Quantity | Measured | Bound | PBF Fig. 4 |
+    |---|---|---|---|
+    | Peak max density | 1.0033 ρ0 | 1.15 | ~1.12 |
+    | Max density, last 20 frames | 1.0013 ρ0 | 1.06 | 1.02–1.045 |
+    | Peak mean compression | 0.00028 | 0.0155 | 1.55 % |
+    | Final mean compression | 0.00019 | 0.005 | 0.45 % |
+
+  - Energy gain 0 (bound 1 % of the drop energy). No NaN, nothing left the box.
+  - PBF's own measure, the Poly6 number density, gives on the same positions a peak of 1.0463 and at most 1.0291
+    in the last 20 frames, also within the bounds.
+- [ ] **Buoyancy (Flex Fig. 12), `Balls_FloatOrSinkByTheirDensity`: fails intermittently.**
+  - Setup: three rigid balls (radius 0.3 m) of 0.3, 0.6 and 2.0 times the fluid's density, dropped onto a pool
+    1 m deep. PBF configuration, 10 s.
+  - It passed in every run up to the full suite below, then failed in 4 of 5 later runs. In the failing runs,
+    the heavy ball rests on fluid particles trapped beneath it: its lowest particle is at 0.116–0.123 m (bound
+    1.5 r = 0.075 m; 0.050–0.064 m when it reaches the ground). The analysis is below. The bounds are unchanged.
+  - Results of a passing run:
+
+    | Ball | Submerged fraction | Archimedes |
+    |---|---|---|
+    | 0.3 | 0.269 | 0.300 |
+    | 0.6 | 0.559 | 0.600 |
+    | 2.0 | 1.000, lies on the bottom | 1.000 |
+
+  - At rest: the heights vary by at most 2.6 mm in the last second (bound 20 mm). No fluid inside a ball.
+  - Flex §11 expects shape-matched bodies to float lower than real ones; here they float slightly higher.
+- [x] Rayleigh–Taylor instability (Flex Fig. 13), `HeavyFluidOnTop_SinksThroughTheLightOne`.
+  - Setup: two immiscible fluids at a density ratio of 4:1, the heavy one on top, 3 m high (2 × 2700 particles),
+    with the interface perturbed by one cosine wave. 5 s.
+  - The heavy fluid ends 0.348 H below the light one (bound 0.25 H; it starts 0.5 H above).
+  - 83.8 % of the available potential energy is released (bound 50 %). Energy gain 0. The fluids cross at
+    t ≈ 1.75 s.
+- [x] Water balloons (Flex Fig. 18), `WaterBalloon_HoldsItsFluidUntilTornOpen` (redesigned, see below).
+  - Setup: Flex's configuration (Table 1), r = 2.5 cm.
+    - Balloon: an icosphere of radius 0.33 m (642 particles, edges 2r), inextensible, pressure 1, tearing at
+      250 N, 30 kg/m².
+    - Fluid: 461 particles (58 kg) inside.
+    - The balloon hangs from a pinned cap of 61 particles, its knot. After 2 s, the 16 particles at its bottom are
+      pulled down at 1 m/s.
+  - Intact until pulled: 0 torn edges, 0 particles outside (bounds 0). The fluid is outside where the generalized
+    winding number over the intact triangles is below 0.5.
+  - First tear 0.10 s after the pull began. Outside 1, 2 and 3 s later: 58.4 %, 98.5 %, 100 % (bound > 50 %).
+    180 edges torn.
+- [x] Further tests:
+  - **Surface tension** (Akinci Fig. 2), `Cube_PullsItselfIntoASphere`: a cube of 10³ particles in zero gravity.
+    - γ = 1: it becomes round (largest radius / R_eq 1.0295, bound 1.10), the centre drifts at 6·10⁻⁶ m/s, and the
+      closest pair is 0.738 · 2r (bound 0.5).
+    - γ = 0: it stays a cube (1.337, bound > 1.25).
+  - **Emitter and drain**, `Emitter_AndDrain_ReachASteadyStream`: a horizontal stream (13 particles per layer,
+    2 m/s) onto a drain box, with a pool smaller than what is emitted in 6 s.
+    - Emitted 1560 of the expected 1560, with no skipped layers.
+    - Over the last 2 s, the live count stays within 7.6 % of its mean (bound 10 %), and drained equals emitted
+      (520 each, bound 10 %).
+  - **Neighbour lists with fluid** match brute force: 2731 particles, 59026 neighbours, at most 59 per particle.
+    A crowded particle reports its true count.
+- [x] Full EditMode suite: 124 passed, 1 skipped, 1 failed.
+  - The failure is the phase 5 ring pile, unchanged: in this run max speed 0.139 m/s (0.249 m/s at phase 5,
+    bound 0.05), closest pair 0.006 · 2r.
+  - The buoyancy test passed in this run (see above).
+- [x] Play mode `06_Fluids`: no errors or warnings. Checked with screenshots and particle read-backs up to 109 s of
+  simulated time:
+  - **Tank:** no particle outside the tank and no NaN. The ball merges into the pool, which comes to rest (max speed
+    0.1–0.3 m/s with the stream running beside it). The 300 and 650 kg/m³ boxes float, tilted as cubes of these
+    densities do, and the 2500 kg/m³ box lies on the bottom. Their heights stay within 5 mm from 18 s on.
+  - **Stream:** steady at 177–215 live particles. Of the 42 627 particles emitted in 109 s, all but those were
+    drained. None left the stream and the sink, and no layer was skipped.
+  - **Balloon:** in two runs, 45 and 56 edges tore. The water poured into the basin and came to rest there
+    (0.02 m/s), with no particle leaving the basin.
+  - Other work on the machine limited the frame rate. Steps beyond `maxStepsPerFrame` were dropped (shown in the
+    HUD): the simulation ran slower than real time, but its steps were unchanged.
+
+**Notes:**
+- **Spiky density with its own gradient** (`FluidKernels`). PBF §3 takes the density from Poly6 and the gradient
+  from Spiky.
+  - Then a correction does not follow the gradient of the density it corrects. A resting column of 512 particles
+    boiled: kinetic energy 30–500 J, growing as the time step shrank.
+  - Poly6 with its own gradient settles but clusters, because its gradient vanishes between close particles: the
+    column sank by 7 %.
+  - Spiky with its own gradient settles to rest and keeps the volume.
+  - With a peaked kernel the self term is large, so the rest density is the Spiky sum over the rest lattice
+    (1.2359 / d³ for h = 2d), and volumes are taken from the lattice cell d³.
+- **Walls and the ground count in the density** (`BoundaryDensity` in `Fluids.compute`).
+  - Without them, a fluid particle at a wall misses the neighbours beyond it, so the wall layer can be compressed
+    by up to half before it resists. Particles stacked up along walls (PBF §9), and a resting pool gained energy
+    without bound.
+  - Akinci et al. 2012 (cited in PBF §9) sample boundaries with particles. Here their contribution is integrated
+    for analytic shapes: the rest lattice is continued as layers into the solid.
+  - The layer coefficient is fitted to the lattice (0.2 % below the integral), so a lattice resting on a surface is
+    exactly at rest density.
+  - Shapes that overlap (a corner, a wall on the ground) combine by multiplying their free fractions. Summed, a
+    corner particle would be 4 % too dense; multiplied, it is 0.5 % (an edge 0.16 %).
+- **Masses enter through the inverse masses.** Each λ uses its particle's own denominator Σ w_k |∇_k C|²
+  (PBF Eq. 9 with Flex Eq. 4–5). Solid particles have no density constraint of their own, and their fluid
+  neighbours push them (two-way coupling).
+- **PBF's configuration runs as steps, not substeps.** PBF runs 4 sub-steps of 10 iterations per frame (§6) and
+  recomputes neighbourhoods once per sub-step (§5). Here neighbours are found once per step, so the tests use 240
+  steps per second with 1 substep and 10 iterations, and the README recommends the same.
+- **Fluid contacts are frictionless.** Two fluid particles never have a contact, because the density constraint
+  keeps them apart. Fluid against solid particles, colliders and the ground slides; adhesion and viscosity act
+  instead.
+- **Surface tension at centimetre scale.**
+  - Akinci's accelerations do not shrink with the particle size, while real surface tension weakens at larger
+    scales. γ = 1, the paper's value for millimetre particles, is far too strong at r = 2.5 cm.
+  - Measured on the sample's stream (r = 2.5 cm, 8 particles per layer, 1.5 m/s): γ ≤ 0.1 keeps it intact.
+  - At γ = 0.25 the stream's free end at the nozzle retracts, throwing particles backwards at 1 m/s, and on the
+    frictionless ground they slid tens of metres. The sample uses γ = 0.05.
+- **Emitter layers.**
+  - The first emitter laid each layer out on a sunflower spiral, which packs some pairs closer than 2r. The
+    density correction turned that into kicks of several m/s at the nozzle.
+  - Layers cut from the square lattice removed the kicks.
+  - A stream exactly at rest density still sat on the edge of the unilateral constraint: rounding-level
+    differences turned into pushes that grew with the shear of the falling stream. In a run without any freed slot,
+    the first deviation came at step 203–227, depending only on the pool size through summation order.
+  - Spreading the layer 5 % wider (same particle count, so the same mass flow) left the stream at about 0.9 ρ0. It
+    only compresses where it lands, and no particle escaped.
+- **Drains park particles.**
+  - A drained particle becomes kinematic, hidden and no longer fluid, at rest in a cell of its own far below the
+    scene, until its owner frees the slot. The list of drained slots is read back asynchronously (at most a fixed
+    number per frame), like broken constraints.
+  - Every write records the drain epoch of its slot. A read-back from an older pass therefore cannot remove a slot
+    that was freed and reused since.
+- **Tearing, and a bug from phase 4.**
+  - HLSL evaluates both operands of `&&`. The break test `... && force > breakForce && ClaimBreak(c)` therefore
+    claimed the group's turn for every constraint of the group in every iteration.
+  - A constraint that was not overloaded took the turn in iteration 0 without breaking, so with more than one
+    iteration a break group never broke. The rope tests passed only because they run 1 iteration with nearly
+    uniform tension.
+  - Fixed with a nested `if`. All other `&&` and `||` operands in the shaders are pure.
+- **A water balloon needs comparable particle masses** (measured with a balloon of radius 0.4 m, edges 1.21 · 2r,
+  3 substeps × 12 iterations).
+  - A fluid particle passes a cloth triangle only if the edges around it stretch to 1.73 · 2r, but contacts
+    between very different masses give way.
+  - Fluid leaked through the intact cloth within 2 s:
+
+    | Fluid : cloth particle mass | Areal density | Leaked |
+    |---|---|---|
+    | 80 | 0.5 kg/m² | 82 % |
+    | 10 | 4 kg/m² | 21–28 % (mostly while settling) |
+    | 4 | 10 kg/m² | 3 % |
+    | 2 | 20 kg/m² | 0 |
+
+  - Smaller steps help but do not suffice: 36 substeps × 1 iteration leaked 27 % at ratio 80.
+  - The test uses a ratio of about 2 (30 kg/m² at r = 2.5 cm, edges 2r).
+- **Rest forces have hot spots.**
+  - A balloon resting on the ground had edge forces of 150–330 N against a mean of 25 N, in the cloth pinched
+    between the fluid and the ground (fluid particles nest in its gaps).
+  - The tear force must stay above them, which is why the test hangs the balloon (see below).
+- **A kinematic pull is infinitely strong.**
+  - Pulled particles move whatever the cloth does, while the tear runs at most one edge per step. Edges that
+    survive are overstretched.
+  - Letting go after a pull of 0.5 m snapped them back at 22–26 m/s. The cloth threw the water out of the basin at
+    8 m/s, and on the frictionless ground some particles reached 15–19 m/s.
+  - Stopping right at the first tear left a hole of 2 edges that held the water.
+  - The sample pulls 0.2 m (the first edge tears after about 0.1 m), holds the cloth, and lets go 2 s later. The
+    cloth then stays below 4 m/s.
+  - The pull is checked once per frame. When it waited for the tear to be read back, a slow frame rate let it run
+    on: 84 edges tore and one particle left the basin. A fixed distance overshoots by at most one frame's steps.
+- **Metal warning in tests:** "Ran out of Graphics Ring Buffer space" appears when editor tests or scripts run many
+  steps synchronously in one editor frame. It does not appear in play mode and does not change results.
+
+**Why the buoyancy test fails intermittently.**
+- **Fluid is trapped under the heavy ball.**
+  - The ball (density 2) sinks onto the bottom layer of the fluid. In an eval of the same setup, two of three runs
+    ended with the ball's lowest particle at 0.113 and 0.118 m and fluid particles on the ground under it.
+  - Those particles were at rest (below 0.02 m/s). The ball presses them down, the ground pushes them up, and
+    nothing pushes them sideways, so they carry it about 7 cm above the ground.
+  - In the third run the ball reached the ground (0.055 m).
+- **Which way a run goes depends on rounding.**
+  - The physics of a step does not depend on timing: tests run a fixed number of steps of fixed length.
+  - But the neighbour grid fills its cells with atomics, so the order in which contributions are summed varies
+    from run to run, and with it the last bits of the result. A sinking ball turns such differences into
+    different landings.
+  - The test passed consistently until the machine was under heavy load from other processes, which plausibly
+    varies the GPU's scheduling, and so the summation order, more.
+- **Open:** the cause is the model, not the load. A real fluid would drain from under the ball; here a particle in
+  the gap between the ball's lattice and the ground stays. Smoother body surfaces (rest overlap, see the phase 5
+  notes) or a squeeze-out of fluid between solids would address it. The bounds and settings stay unchanged.
+
+**Redesigned after a first run** (listed for transparency; the reasons are in the test comments):
+- **Ball drop: measurement.** It measures the density as the solver defines it: Spiky, with the ground and the
+  walls, which is stricter than without them. The bounds are unchanged, and PBF's Poly6 number density is reported
+  for comparison (above).
+- **Water balloon: scenario.**
+  - The first version had a balloon of radius 0.4 m (20 kg/m², tearing at 400 N) resting on the ground. It was
+    held by a cap on one side and pulled by a cap on the other at 1 m/s.
+  - Only 35 edges tore, and 35 % of the fluid came out (bound > 50 %).
+  - The result depended on which cap tore out first, and pulling a free balloon drags all of it (about 170 kg).
+  - The test now hangs the balloon from its knot and pulls its bottom, as in Flex Fig. 18, with the same bounds.
+- **Emitter and drain: setup.**
+  - The first run used an emitter radius of 2r: 3 particles per layer and only 360 emitted, so it failed its own
+    precondition that more be emitted than the pool holds. All other values passed. The radius is now 4r
+    (13 per layer).
+  - The second run failed the steady-state bound: 12.4 % against 10 %, because particles were thrown out of the
+    stream. The emitter was fixed (see notes), and the bounds are unchanged.
+
+**Open points:**
+- **The buoyancy test fails intermittently** (see above): fluid trapped under a heavy body can carry it.
+- **Results vary in the last bits from run to run** (atomics in the neighbour grid), so chaotic scenes such as
+  sinking bodies do not repeat exactly.
+- **Rendering:** fluid is drawn as spheres. A layer thinner than a particle (the balloon's 58 l spread over the
+  basin, 2.3 cm deep) looks like loose beads. Screen-space fluid rendering follows in phase 7.
+- **Surface tension** has to be scaled down by hand for large particles (γ ≤ 0.1 at r = 2.5 cm). An emitter could
+  hold its newest layer like a nozzle wall.
+- **No friction or adhesion between fluid and colliders or the ground:** droplets that leave a container slide
+  away. Adhesion acts only between fluid and solid particles.
+- **Water balloons:**
+  - the skin has to be about 100 times heavier than rubber (mass ratio about 2), with edges of 2r
+  - drops from 3 m (7.7 m/s) spray through the cloth and bounce
+  - a pulled balloon that is not held drags along instead of tearing
+  - tears run at one edge per time step
+- **Drains are boxes**, read back once per frame with a fixed budget per frame.
 
 ### Phase 7: Fluid rendering
 
@@ -578,6 +826,7 @@ Assets/unified-solver/
     Particles/    particle state, phase, slot allocator
     Constraints/  constraint types and their GPU storage
     Actors/       cloth, rope and body instances, topology, body shapes, procedural meshes, components
+    Fluids/       fluid instances and shapes, emitters, drains, kernel constants, components
     Rendering/    particle renderer, cloth and rope mesh drawer, instanced body drawer
     Shaders/      HLSL includes; Resources/UnifiedSolver/ holds the shaders loaded at runtime
     Diagnostics/  debug HUD

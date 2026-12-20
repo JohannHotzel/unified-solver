@@ -21,6 +21,7 @@ namespace UnifiedSolver
         public const string SolverMeshesPath = "UnifiedSolver/SolverMeshes";
         public const string SolverMeshShaderPath = "UnifiedSolver/SolverMesh";
         public const string ShapeMatchingPath = "UnifiedSolver/ShapeMatching";
+        public const string FluidsPath = "UnifiedSolver/Fluids";
 
         public const int ThreadGroupSize = 64;
 
@@ -107,6 +108,7 @@ namespace UnifiedSolver
         public static readonly int BaseColor = Shader.PropertyToID("_BaseColor");
         public static readonly int KinematicColor = Shader.PropertyToID("_KinematicColor");
         public static readonly int ColorByGroup = Shader.PropertyToID("_ColorByGroup");
+        public static readonly int ParticleFilter = Shader.PropertyToID("_ParticleFilter");
         public static readonly int WorldToSolver = Shader.PropertyToID("_WorldToSolver");
         public static readonly int BaseMap = Shader.PropertyToID("_BaseMap");
         public static readonly int Specular = Shader.PropertyToID("_Specular");
@@ -138,5 +140,31 @@ namespace UnifiedSolver
         public static readonly int ParticleSdf = Shader.PropertyToID("_ParticleSdf");
         public static readonly int ParticleBodies = Shader.PropertyToID("_ParticleBodies");
         public static readonly int BodyIndices = Shader.PropertyToID("_BodyIndices");
+        public static readonly int FluidDensities = Shader.PropertyToID("_FluidDensities");
+        public static readonly int FluidLambdas = Shader.PropertyToID("_FluidLambdas");
+        public static readonly int FluidNormals = Shader.PropertyToID("_FluidNormals");
+        public static readonly int FluidVorticity = Shader.PropertyToID("_FluidVorticity");
+        public static readonly int FluidVelocityDeltas = Shader.PropertyToID("_FluidVelocityDeltas");
+        public static readonly int FluidBoundary = Shader.PropertyToID("_FluidBoundary");
+        public static readonly int RestSpacing = Shader.PropertyToID("_RestSpacing");
+        public static readonly int BoundaryCoefficient = Shader.PropertyToID("_BoundaryCoefficient");
+        public static readonly int KernelRadius = Shader.PropertyToID("_KernelRadius");
+        public static readonly int Poly6Coefficient = Shader.PropertyToID("_Poly6Coefficient");
+        public static readonly int SpikyCoefficient = Shader.PropertyToID("_SpikyCoefficient");
+        public static readonly int InvRestDensity = Shader.PropertyToID("_InvRestDensity");
+        public static readonly int SolidWeight = Shader.PropertyToID("_SolidWeight");
+        public static readonly int Regularization = Shader.PropertyToID("_Regularization");
+        public static readonly int ArtificialPressureScale = Shader.PropertyToID("_ArtificialPressureScale");
+        public static readonly int InvArtificialPressureW = Shader.PropertyToID("_InvArtificialPressureW");
+        public static readonly int ViscosityBlend = Shader.PropertyToID("_ViscosityBlend");
+        public static readonly int Vorticity = Shader.PropertyToID("_Vorticity");
+        public static readonly int SurfaceTension = Shader.PropertyToID("_SurfaceTension");
+        public static readonly int Adhesion = Shader.PropertyToID("_Adhesion");
+        public static readonly int Drains = Shader.PropertyToID("_Drains");
+        public static readonly int DrainCount = Shader.PropertyToID("_DrainCount");
+        public static readonly int DrainedList = Shader.PropertyToID("_DrainedList");
+        public static readonly int DrainedListCapacity = Shader.PropertyToID("_DrainedListCapacity");
+        public static readonly int ParkSpacing = Shader.PropertyToID("_ParkSpacing");
+        public static readonly int FluidColor = Shader.PropertyToID("_FluidColor");
     }
 }

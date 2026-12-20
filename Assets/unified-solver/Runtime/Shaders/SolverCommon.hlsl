@@ -61,6 +61,19 @@ bool PhasesCollide(int a, int b)
     return (a & PHASE_GROUP_MASK) != (b & PHASE_GROUP_MASK) || (a & b & PHASE_SELF_COLLIDE) != 0;
 }
 
+bool IsFluid(int phase)
+{
+    return (phase & PHASE_FLUID) != 0;
+}
+
+// Whether two particles interact at all: they collide, or both are fluid. Fluid particles of one group always
+// form one fluid (density constraint, cohesion), with or without the self-collide flag; fluids of different groups
+// are different phases that still share the density (Flex §7.1).
+bool PhasesInteract(int a, int b)
+{
+    return PhasesCollide(a, b) || (a & b & PHASE_FLUID) != 0;
+}
+
 // Friction anchor of a contact: the position its tangential displacement is measured from.
 //
 // A contact that already touched at the start of the step (resting contact) is anchored there, like the frictional
@@ -93,7 +106,9 @@ float GroundConstraint(float4 plane, float3 x, float3 xn, float particleRadius, 
 // Neighbour grid: the domain is unbounded. Integer cell coordinates are hashed into a table of fixed size, so memory
 // depends on the particle capacity and not on the extent of the simulation. Different cells may share a bucket;
 // that only adds candidates, which BuildNeighbors rejects by comparing cell coordinates.
-#define MAX_NEIGHBORS 64
+// 96 entries: a fluid particle lists everything within its kernel radius 4r plus the margin, about 48 neighbours at
+// rest density for the default margin of 0.5 r and 65 for a margin of 1 r (see NeighborGrid).
+#define MAX_NEIGHBORS 96
 
 int3 CellCoord(float3 position, float invCellSize)
 {
