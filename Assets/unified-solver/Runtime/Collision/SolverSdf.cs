@@ -64,5 +64,29 @@ namespace UnifiedSolver
 
         /// <summary>Grid position of a sample.</summary>
         public Vector3 SamplePosition(int x, int y, int z) => boundsMin + cellSize * new Vector3(x, y, z);
+
+        /// <summary>
+        /// Signed distance at a point in the mesh's space, interpolated trilinearly. Outside the grid the value at the
+        /// nearest grid point plus the distance to it, which never underestimates how far outside the point is.
+        /// </summary>
+        public float Sample(Vector3 position)
+        {
+            Vector3 max = BoundsMax;
+            Vector3 clamped = Vector3.Min(Vector3.Max(position, boundsMin), max);
+            float outside = Vector3.Distance(position, clamped);
+
+            Vector3 g = (clamped - boundsMin) / cellSize;
+            int x0 = Mathf.Min((int)g.x, resolution.x - 2);
+            int y0 = Mathf.Min((int)g.y, resolution.y - 2);
+            int z0 = Mathf.Min((int)g.z, resolution.z - 2);
+            float fx = g.x - x0, fy = g.y - y0, fz = g.z - z0;
+
+            float c00 = Mathf.Lerp(this[x0, y0, z0], this[x0 + 1, y0, z0], fx);
+            float c10 = Mathf.Lerp(this[x0, y0 + 1, z0], this[x0 + 1, y0 + 1, z0], fx);
+            float c01 = Mathf.Lerp(this[x0, y0, z0 + 1], this[x0 + 1, y0, z0 + 1], fx);
+            float c11 = Mathf.Lerp(this[x0, y0 + 1, z0 + 1], this[x0 + 1, y0 + 1, z0 + 1], fx);
+            float value = Mathf.Lerp(Mathf.Lerp(c00, c10, fy), Mathf.Lerp(c01, c11, fy), fz);
+            return value + outside;
+        }
     }
 }

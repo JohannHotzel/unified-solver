@@ -39,6 +39,12 @@ float _StaticFriction;
 float _DynamicFriction;
 uint _FirstSubstep;
 
+// Shape-matched bodies, for the ground contact of their particles (see BodyContacts.hlsl).
+StructuredBuffer<int> _ParticleBodies;
+StructuredBuffer<float4> _BodyStates;
+StructuredBuffer<uint> _BodyContacts;
+#include "../../BodyContacts.hlsl"
+
 void ClearDeltas(uint slot)
 {
     uint base = slot * DELTA_STRIDE;
@@ -139,6 +145,9 @@ void ApplyDisplacements(uint3 id : SV_DispatchThreadID)
 // existed at the start of the substep may only be removed at _MaxDepenetrationSpeed (Small Steps Eq. 10), which
 // avoids explosive separation when the substep is small. Friction follows Flex Eq. 23-24 with an immovable partner;
 // with the penetration depth g dt^2 of a resting particle this is exact Coulomb friction (deceleration mu_k g).
+//
+// A particle of a shape-matched body is moved by the impulses that the body's inverse mass at the contact gives
+// (BodyInverseMass); shape matching, which follows, turns that into the motion of the whole body.
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void CollideGround(uint3 id : SV_DispatchThreadID)
 {
@@ -151,32 +160,44 @@ void CollideGround(uint3 id : SV_DispatchThreadID)
         return;
 
     float3 n = _GroundPlane.xyz;
-    float separation = dot(n, x.xyz) + _GroundPlane.w - _ParticleRadius;
-    if (separation >= 0.0)
-        return;
-
-    float initialOverlap = max(-(dot(n, _PrevPositions[slot].xyz) + _GroundPlane.w - _ParticleRadius), 0.0);
-    float allowedOverlap = max(initialOverlap - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
-    float c = separation + allowedOverlap;
+    float3 xn = _PrevPositions[slot].xyz;
+    float c = GroundConstraint(_GroundPlane, x.xyz, xn, _ParticleRadius, _MaxDepenetrationSpeed * _SubstepDt);
     if (c >= 0.0)
         return;
 
-    x.xyz -= c * n;
-
     // The ground is solved per particle after the particle contacts, so its friction already sees their sideways
     // push within the same substep and can be anchored at the start of the substep (compare FrictionAnchor).
-    float3 motion = x.xyz - _PrevPositions[slot].xyz;
+    float3 contact = x.xyz - c * n;
+    float3 motion = contact - xn;
     float3 tangential = motion - dot(motion, n) * n;
     float tangentialLength = length(tangential);
     float depth = -c;
-    if (tangentialLength > 0.0)
+    if (!IsBodyParticle(slot))
     {
-        x.xyz -= tangentialLength < _StaticFriction * depth
-            ? tangential
-            : tangential * min(_DynamicFriction * depth / tangentialLength, 1.0);
+        if (tangentialLength > 0.0)
+        {
+            contact -= tangentialLength < _StaticFriction * depth
+                ? tangential
+                : tangential * min(_DynamicFriction * depth / tangentialLength, 1.0);
+        }
+        _Positions[slot] = float4(contact, x.w);
+        return;
     }
 
-    _Positions[slot] = x;
+    // Body particle: normal impulse, then the friction impulse bounded by mu times it (Coulomb), each along its own
+    // direction with the inverse mass the body has there.
+    float normalImpulse = depth / ContactInverseMass(slot, x.xyz, x.w, n, BODY_WORLD_CONTACTS);
+    float3 delta = x.w * normalImpulse * n;
+    if (tangentialLength > 0.0)
+    {
+        float3 direction = tangential / tangentialLength;
+        float frictionImpulse = tangentialLength
+            / ContactInverseMass(slot, x.xyz, x.w, direction, BODY_WORLD_CONTACTS);
+        if (!(frictionImpulse < _StaticFriction * normalImpulse))
+            frictionImpulse = min(_DynamicFriction * normalImpulse, frictionImpulse);
+        delta -= x.w * frictionImpulse * direction;
+    }
+    _Positions[slot] = float4(x.xyz + delta, x.w);
 }
 
 // Velocity update, Small Steps Alg. 1 line 11: v <- (x - x_n) / dt.

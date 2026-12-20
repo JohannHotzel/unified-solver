@@ -2,8 +2,11 @@
 // the corrections immediately (Gauss-Seidel within the particle), so it never needs averaging. Shapes move during
 // the frame: the pose of a substep is interpolated between the pose at the start and at the end of the frame, and
 // friction acts on the motion relative to the surface point under the particle (Tutorial 5.4.4). Shapes push
-// particles but feel no force (one-way coupling).
+// particles but feel no force (one-way coupling). Particles of shape-matched bodies are moved by impulses with the
+// body's inverse mass at the contact (BodyInverseMass in Bodies.hlsl); CountShapeContacts adds their contacts to the
+// body's count for the mass splitting.
 
+#pragma kernel CountShapeContacts
 #pragma kernel CollideShapes
 
 #include "../../SolverCommon.hlsl"
@@ -24,6 +27,11 @@ float _SubstepDt;
 float _MaxDepenetrationSpeed;
 float _ColliderT0;  // fraction of the frame at the start of the substep
 float _ColliderT1;  // fraction of the frame at the end of the substep
+
+StructuredBuffer<int> _ParticleBodies;
+StructuredBuffer<float4> _BodyStates;
+RWStructuredBuffer<uint> _BodyContacts;
+#include "../../BodyContacts.hlsl"
 
 float SdfValue(SdfInfo info, int3 cell)
 {
@@ -82,6 +90,64 @@ float ShapeDistance(GpuCollider c, float3 p, out float3 normal)
     return distance;
 }
 
+// Contact of a particle at x, which was at xn at the start of the substep, with shape c. Returns the constraint
+// value, negative when violated; then n is the normal and surfaceMotion the motion of the surface point under the
+// particle during the substep.
+float ShapeConstraint(GpuCollider c, float3 x, float3 xn, out float3 n, out float3 surfaceMotion)
+{
+    // No early return: Metal then warns of an uninitialised result.
+    n = float3(0.0, 1.0, 0.0);
+    surfaceMotion = 0.0;
+    float constraint = 1.0;
+    float3 p0, p1;
+    float4 q0, q1;
+    ColliderPose(c, _ColliderT0, p0, q0);
+    ColliderPose(c, _ColliderT1, p1, q1);
+
+    float3 local = InverseRotateVector(q1, x - p1);
+    // size.w bounds the shape around its origin; negative means unbounded (plane).
+    if (c.size.w < 0.0 || dot(local, local) <= (c.size.w + _ParticleRadius) * (c.size.w + _ParticleRadius))
+    {
+        float3 localNormal;
+        constraint = ShapeDistance(c, local, localNormal) - _ParticleRadius;
+        if (constraint < 0.0)
+        {
+            // Overlap that existed at the start of the substep may only be removed at _MaxDepenetrationSpeed
+            // (Small Steps Eq. 10), measured against the shape at the start of the substep.
+            float3 unusedNormal;
+            float initialSeparation = ShapeDistance(c, InverseRotateVector(q0, xn - p0), unusedNormal)
+                - _ParticleRadius;
+            constraint += max(-initialSeparation - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
+            n = RotateVector(q1, localNormal);
+            surfaceMotion = (p1 + RotateVector(q1, local)) - (p0 + RotateVector(q0, local));
+        }
+    }
+    return constraint;
+}
+
+// Adds the shape contacts of body particles to their bodies' counts, before the contacts are solved.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void CountShapeContacts(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float4 x = _Positions[slot];
+    if (x.w <= 0.0 || !IsBodyParticle(slot))
+        return;
+
+    float3 xn = _PrevPositions[slot].xyz;
+    uint contacts = 0;
+    for (uint k = 0; k < _ColliderCount; k++)
+    {
+        float3 n, surfaceMotion;
+        if (ShapeConstraint(_Colliders[k], x.xyz, xn, n, surfaceMotion) < 0.0)
+            contacts++;
+    }
+    CountBodyContacts(slot, BODY_WORLD_CONTACTS, contacts);
+}
+
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void CollideShapes(uint3 id : SV_DispatchThreadID)
 {
@@ -94,55 +160,57 @@ void CollideShapes(uint3 id : SV_DispatchThreadID)
         return;
 
     float3 xn = _PrevPositions[slot].xyz;
+    bool body = IsBodyParticle(slot);
+    // The contact point: the particle itself, or for a body particle where the contact moves it (the shapes after
+    // the first see it there); a body particle itself is moved by delta.
+    float3 contact = x.xyz;
+    float3 delta = 0.0;
     bool moved = false;
 
     for (uint k = 0; k < _ColliderCount; k++)
     {
         GpuCollider c = _Colliders[k];
-        float3 p0, p1;
-        float4 q0, q1;
-        ColliderPose(c, _ColliderT0, p0, q0);
-        ColliderPose(c, _ColliderT1, p1, q1);
-
-        float3 local = InverseRotateVector(q1, x.xyz - p1);
-        // size.w bounds the shape around its origin; negative means unbounded (plane).
-        if (c.size.w >= 0.0 && dot(local, local) > (c.size.w + _ParticleRadius) * (c.size.w + _ParticleRadius))
-            continue;
-
-        float3 localNormal;
-        float separation = ShapeDistance(c, local, localNormal) - _ParticleRadius;
-        if (separation >= 0.0)
-            continue;
-
-        // Overlap that existed at the start of the substep may only be removed at _MaxDepenetrationSpeed
-        // (Small Steps Eq. 10), measured against the shape at the start of the substep.
-        float3 unusedNormal;
-        float initialSeparation = ShapeDistance(c, InverseRotateVector(q0, xn - p0), unusedNormal) - _ParticleRadius;
-        float allowedOverlap = max(-initialSeparation - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
-        float constraint = separation + allowedOverlap;
+        float3 n, surfaceMotion;
+        float constraint = ShapeConstraint(c, contact, xn, n, surfaceMotion);
         if (constraint >= 0.0)
             continue;
 
-        float3 n = RotateVector(q1, localNormal);
-        x.xyz -= constraint * n;
+        contact -= constraint * n;
 
         // Friction (Flex Eq. 23-24) against the motion of the surface point under the particle during the substep.
         // Shapes are solved after the particle contacts, so the substep start is a sufficient anchor (see
         // FrictionAnchor in SolverCommon.hlsl).
-        float3 surfaceMotion = (p1 + RotateVector(q1, local)) - (p0 + RotateVector(q0, local));
-        float3 motion = (x.xyz - xn) - surfaceMotion;
+        float3 motion = (contact - xn) - surfaceMotion;
         float3 tangential = motion - dot(motion, n) * n;
         float tangentialLength = length(tangential);
         float depth = -constraint;
+        float3 friction = 0.0;
         if (tangentialLength > 0.0)
         {
-            x.xyz -= tangentialLength < c.friction.x * depth
+            friction = tangentialLength < c.friction.x * depth
                 ? tangential
                 : tangential * min(c.friction.y * depth / tangentialLength, 1.0);
         }
+        if (body)
+        {
+            // Normal impulse, then the friction impulse bounded by mu times it, each with the inverse mass the
+            // body has at the particle along its direction.
+            float normalImpulse = depth / ContactInverseMass(slot, x.xyz, x.w, n, BODY_WORLD_CONTACTS);
+            delta += x.w * normalImpulse * n;
+            if (tangentialLength > 0.0)
+            {
+                float3 direction = tangential / tangentialLength;
+                float frictionImpulse = tangentialLength
+                    / ContactInverseMass(slot, x.xyz, x.w, direction, BODY_WORLD_CONTACTS);
+                if (!(frictionImpulse < c.friction.x * normalImpulse))
+                    frictionImpulse = min(c.friction.y * normalImpulse, frictionImpulse);
+                delta -= x.w * frictionImpulse * direction;
+            }
+        }
+        contact -= friction;
         moved = true;
     }
 
     if (moved)
-        _Positions[slot] = x;
+        _Positions[slot] = float4(body ? x.xyz + delta : contact, x.w);
 }

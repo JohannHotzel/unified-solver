@@ -26,11 +26,13 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
      signed distance field). F toggles friction, Space starts and stops the drum, R rebuilds.
    - `04_ClothAndRopes`: a flag in the wind, a sheet draped over the bunny, a balloon, a rope pendulum that snaps
      at 45 N and an unbreakable rope. W toggles the wind, R rebuilds.
+   - `05_RigidAndSoftBodies`: a tower of boxes, rings dropped into a bin, and a rigid, a soft and a plastic bunny.
+     R rebuilds.
 3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
    `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
 
-Particles live in the space of the solver's transform. Cloth and ropes have components (below); anything else is
-built from particles and constraints through `Solver.Core`:
+Particles live in the space of the solver's transform. Cloth, ropes and bodies have components (below); anything
+else is built from particles and constraints through `Solver.Core`:
 
 ```csharp
 SolverCore core = solver.Core;
@@ -76,6 +78,34 @@ Tips:
 - **Resolution.** Particles cover the surface only if mesh edges are at most 2 × the particle radius.
 - **Keep scenes near the solver's origin**: float precision limits how still a resting cloth can be far away.
 
+## Rigid, soft and plastic bodies
+
+Add **Unified Solver → Body** to a child of a solver. The shape is a box, a ring (torus) or a mesh. A mesh is
+filled with particles from its signed distance field: bake it with **Assets → Unified Solver → Bake SDF**, or leave
+the field empty and the body bakes it when it is created (the mesh must be readable). Each particle keeps the
+distance and direction to the surface, so bodies that interpenetrate are pushed apart along the right normals
+(Flex §5.1). One component can create a grid of copies, optionally with random orientations. The bodies are
+drawn with one instanced call per component, straight from the solver's buffers.
+
+The material sets the density and the shape matching:
+- **Compliance 0** is rigid. Above 0 the body is soft: every particle is held to its place in the best-fitting
+  pose like a mass on a spring, and 1/√compliance is the angular frequency of that swing (1e-3 s² ≈ 5 Hz).
+- **Plasticity:** deformation beyond the yield becomes permanent at the creep rate (1/s), up to a maximum. It needs
+  a compliance above 0.
+
+Under the hood the component uses `BodyShape` and `BodyInstance`, which also work on a bare `SolverCore`.
+`SolverCore.ReadBodyStates` returns centre of mass, rotation and the rest-to-solver transform.
+
+Tips:
+- **Iterations.** Rigid bodies resting on each other need a few iterations per substep: a pile of rings in the
+  sample uses 8 substeps × 4 iterations. With 1 iteration, piles slowly sink into each other.
+- **Soft bodies want 1 iteration.** More iterations make them stiffer than their compliance.
+- **Soft bodies sag** by about (particles / particles touching the ground) × g × compliance. Use small compliances
+  (the sample's soft bunny uses 5e-5) and some `SolverSettings.damping` so they settle.
+- **Stacks:** `SolverSettings.stackMassScale` (Flex Eq. 21) makes stacks settle faster and compress less.
+- **Size:** the particle diameter 2r is the lattice spacing, so features thinner than 2r disappear. Shape matching
+  converges more slowly with more particles per body, so small to medium bodies work best (Flex §11).
+
 ## Colliders
 
 Add **Unified Solver → Solver Collider** to a GameObject with a Sphere, Box or Capsule collider, or set its source
@@ -103,3 +133,4 @@ Assets/unified-solver/
 - Macklin, M., Müller, M. & Chentanez, N. (2016). *XPBD: Position-Based Simulation of Compliant Constrained Dynamics*.
 - Bender, J., Müller, M. & Macklin, M. (2017). *A Survey on Position Based Dynamics*.
 - Macklin, M. et al. (2019). *Small Steps in Physics Simulation*.
+- Müller, M. et al. (2016). *A Robust Method to Extract the Rotational Part of Deformations*.

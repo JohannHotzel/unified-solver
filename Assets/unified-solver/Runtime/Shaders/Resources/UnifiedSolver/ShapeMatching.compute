@@ -1,0 +1,427 @@
+// Shape matching of rigid, soft and plastic bodies (Flex §5, Müller et al. 2005, Tutorial 5.11).
+//
+// One thread group per body. Two parallel reductions over its particles give the centre of mass c and the matrix
+// A = sum_i m_i (x_i - c) r_i^T (Flex Eq. 16), r_i being the particle's offset from the centre in the rest shape.
+// The rotation R closest to A, the rotation of its polar decomposition, is found with the iterative method of the
+// Rotation paper (Müller et al. 2016), warm-started from the rotation of the previous solve; see ExtractRotation.
+// Every particle then moves towards its goal g_i = R r_i + c (Flex Eq. 15). The goals conserve linear and angular
+// momentum: sum m (g - x) = 0, and the torque sum m (x - c) x (R r) vanishes because R^T A is symmetric. How
+// the corrections keep that in float32 is explained in ShapeMatch; a third reduction serves that.
+//
+// Each particle belongs to one body only, so the result is written directly, without averaging.
+
+#pragma kernel ShapeMatch
+#pragma kernel CopyStates
+
+#include "../../SolverCommon.hlsl"
+#include "../../Bodies.hlsl"
+
+// Mirrors ShapeMatchingSet.GpuBody (96 bytes).
+struct Body
+{
+    int particleStart;
+    int particleCount;
+    float compliance;       // per unit mass, s^2
+    float plasticYield;
+    float plasticCreep;     // 1/s
+    float plasticMax;
+    float sphereMoment;     // M r^2 / 5, see LinearDeformation
+    int flags;              // BODY_FLAG_*
+    float4 restCenter;      // xyz: centre of mass in rest space
+    float4 restMomentA;     // B0 = sum m r r^T: xx, yy, zz, xy
+    float4 restMomentB;     // xz, yz, total mass, unused
+    float4 restResidue;     // xyz: sum m r / M of the float offsets, zero but for rounding; w unused
+};
+
+#define BODY_FLAG_SOFT 1
+#define BODY_FLAG_PLASTIC 2
+
+#define SM_GROUP_SIZE 64
+#define MAX_ROTATION_ITERATIONS 8
+#define ROTATION_TOLERANCE 1e-9
+
+RWStructuredBuffer<float4> _Positions;
+StructuredBuffer<Body> _Bodies;
+StructuredBuffer<uint> _BodyParticles;       // slots, body after body
+StructuredBuffer<float4> _BodyRestOffsets;   // xyz: rest position minus rest centre of mass
+RWStructuredBuffer<float4> _BodyDeviations;  // scratch: xyz deviation from the previous goal, see ShapeMatch
+RWStructuredBuffer<float4> _BodyStates;      // BODY_STATE_STRIDE float4 per body id
+RWStructuredBuffer<uint> _BodyContacts;      // 2 contact counts per body for this iteration; reset here
+uint _BodyCount;
+uint _BodyGroupsX;
+float _SubstepDt;
+uint _LastIteration;
+uint _OpaqueZero;   // always 0; XOR with it hides a value from algebraic simplification
+
+StructuredBuffer<float4> _SourceStates;
+uint _CopyCount;
+
+groupshared float4 sharedA[SM_GROUP_SIZE];
+groupshared float4 sharedB[SM_GROUP_SIZE];
+groupshared float4 sharedC[SM_GROUP_SIZE];
+
+void ReduceShared(uint t)
+{
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = SM_GROUP_SIZE / 2; stride > 0; stride >>= 1)
+    {
+        if (t < stride)
+        {
+            sharedA[t] += sharedA[t + stride];
+            sharedB[t] += sharedB[t + stride];
+            sharedC[t] += sharedC[t + stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+
+static const float3x3 Identity = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+
+float3x3 Inverse(float3x3 m)
+{
+    float3 c0 = cross(m[1], m[2]);
+    float3 c1 = cross(m[2], m[0]);
+    float3 c2 = cross(m[0], m[1]);
+    return transpose(float3x3(c0, c1, c2)) / dot(m[0], c0);
+}
+
+float4 QuatMul(float4 a, float4 b)
+{
+    return float4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
+}
+
+// Rotation R closest to the matrix A with columns a0, a1, a2, i.e. the rotation of its polar decomposition, after
+// the Rotation paper (Müller et al. 2016). R is treated as a rigid body pulled towards A by springs between the tips
+// of its axes r_k and the columns a_k, and turned about their torque (Eq. 4) with an exact rotation (Eq. 1):
+//     R <- exp(omega) R
+// until the torque vanishes, which is the condition for R^T A to be symmetric (Appendix A). R stays proper even for
+// degenerate or inverted A, and axes about which A carries no information keep the previous rotation.
+//
+// Two changes to the paper's Eq. 7, both measured on free bodies spinning at 3 rad/s (16 substeps of 1/960 s),
+// where every rotation the solve falls short of is lost as angular velocity:
+//  - The increment over the previous rotation R0 is solved for, as the rotation closest to R0^T A, starting from
+//    the identity. A warm-started absolute quaternion cannot resolve updates below about 1e-7 rad in float32 and
+//    stalls behind the solution: a cube kept 97.3 % of its spin after 2 s instead of the 98.2 % that the exact
+//    polar decomposition gives (that loss of order (omega h)^2 is inherent to the position projection).
+//  - Step length: Eq. 7 divides the torque by tr(R^T A), which removes only s_k / tr(S) of the error about the
+//    principal axis k per iteration. About the long axis of a 2:1:1 box that is 0.68, and after 64 iterations it
+//    still kept only 93.5 % of its spin (a 16:2:2 rod 0 %). The Newton step divides by the Hessian of the energy
+//    instead, tr(S) I - S with S the symmetric part of R^T A, and converges quadratically. Where that matrix is not
+//    positive definite (far from the solution, inverted or flat A) the paper's step is taken.
+//
+// Returns the increment D, R = R0 D.
+float4 ExtractRotation(float3 a0, float3 a1, float3 a2, float4 q)
+{
+    float4 inverse = float4(-q.xyz, q.w);
+    a0 = QuatRotate(inverse, a0);
+    a1 = QuatRotate(inverse, a1);
+    a2 = QuatRotate(inverse, a2);
+    // The rotation does not depend on the scale of A; unit Frobenius norm makes the tolerances absolute. A zero A
+    // carries no information and keeps the previous rotation (no early return: the compiler then warns about
+    // uninitialised variables on Metal).
+    float4 d = float4(0.0, 0.0, 0.0, 1.0);
+    float norm = sqrt(dot(a0, a0) + dot(a1, a1) + dot(a2, a2));
+    float scale = norm > 0.0 ? 1.0 / norm : 0.0;
+    a0 *= scale;
+    a1 *= scale;
+    a2 *= scale;
+
+    [loop]
+    for (int iteration = 0; iteration < MAX_ROTATION_ITERATIONS; iteration++)
+    {
+        float3 r0 = QuatRotate(d, float3(1.0, 0.0, 0.0));
+        float3 r1 = QuatRotate(d, float3(0.0, 1.0, 0.0));
+        float3 r2 = QuatRotate(d, float3(0.0, 0.0, 1.0));
+        // M = D^T A in the frame of the current D: torque t = sum_k e_k x M e_k, the paper's torque in that frame.
+        float3x3 m = float3x3(
+            dot(r0, a0), dot(r0, a1), dot(r0, a2),
+            dot(r1, a0), dot(r1, a1), dot(r1, a2),
+            dot(r2, a0), dot(r2, a1), dot(r2, a2));
+        float3 torque = float3(m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1]);
+        float trace = m[0][0] + m[1][1] + m[2][2];
+        float3x3 hessian = trace * Identity - 0.5 * (m + transpose(m));
+        float minor = hessian[0][0] * hessian[1][1] - hessian[0][1] * hessian[1][0];
+        float3 step = torque / (abs(trace) + 1e-9);
+        if (hessian[0][0] > 0.0 && minor > 0.0 && determinant(hessian) > 1e-6)
+            step = mul(Inverse(hessian), torque);
+
+        float3 omega = QuatRotate(d, step);
+        float w = length(omega);
+        if (w < ROTATION_TOLERANCE)
+            break;
+        float half = 0.5 * w;
+        d = normalize(QuatMul(float4(omega * (sin(half) / w), cos(half)), d));
+    }
+    return d;
+}
+
+// D v - v for a unit quaternion D, formed from small terms: for the small turn of one substep it keeps the
+// precision of the change instead of that of v.
+float3 TurnChange(float4 d, float3 v)
+{
+    float3 t = 2.0 * cross(d.xyz, v);
+    return d.w * t + cross(d.xyz, t);
+}
+
+float3x3 QuatToMatrix(float4 q)
+{
+    float3 c0 = QuatRotate(q, float3(1.0, 0.0, 0.0));
+    float3 c1 = QuatRotate(q, float3(0.0, 1.0, 0.0));
+    float3 c2 = QuatRotate(q, float3(0.0, 0.0, 1.0));
+    return transpose(float3x3(c0, c1, c2));
+}
+
+float FrobeniusNorm(float3x3 m)
+{
+    return sqrt(dot(m[0], m[0]) + dot(m[1], m[1]) + dot(m[2], m[2]));
+}
+
+// B = sum m r r^T of the (plastically deformed) rest shape.
+float3x3 RestMoment(Body body, float3x3 plastic)
+{
+    float3x3 restMoment = float3x3(
+        body.restMomentA.x, body.restMomentA.w, body.restMomentB.x,
+        body.restMomentA.w, body.restMomentA.y, body.restMomentB.y,
+        body.restMomentB.x, body.restMomentB.y, body.restMomentA.z);
+    return mul(mul(plastic, restMoment), transpose(plastic));
+}
+
+// Best-fitting linear map from the (plastically deformed) rest shape to the current one, A_pq A_qq^-1 (Müller et
+// al. 2005, Tutorial Eq. 43). Every particle is treated as a small solid sphere with second moment m r^2 / 5 I that
+// turns with R; this adds sphereMoment R to A_pq and sphereMoment I to A_qq, keeps A_qq invertible for bodies
+// one particle thick and leaves rigid motion exact (A_pq = R A_qq gives R).
+float3x3 LinearDeformation(float3x3 apq, float3x3 rotation, float3x3 plastic, Body body)
+{
+    float3x3 aqq = RestMoment(body, plastic) + body.sphereMoment * Identity;
+    return mul(apq + body.sphereMoment * rotation, Inverse(aqq));
+}
+
+[numthreads(SM_GROUP_SIZE, 1, 1)]
+void ShapeMatch(uint3 groupId : SV_GroupID, uint3 threadId : SV_GroupThreadID)
+{
+    // Both conditions are uniform over the group, so returning keeps the barriers below valid.
+    uint bodyIndex = groupId.y * _BodyGroupsX + groupId.x;
+    if (bodyIndex >= _BodyCount)
+        return;
+    Body body = _Bodies[bodyIndex];
+    if (body.particleCount <= 0)
+        return;
+
+    uint t = threadId.x;
+    uint count = (uint)body.particleCount;
+    uint stateBase = bodyIndex * BODY_STATE_STRIDE;
+    bool plasticBody = (body.flags & BODY_FLAG_PLASTIC) != 0;
+    float4 q = _BodyStates[stateBase + BODY_ROTATION];
+    float3 reference = _BodyStates[stateBase + BODY_CENTER].xyz;
+    float3x3 plastic = float3x3(
+        _BodyStates[stateBase + BODY_PLASTIC + 0].xyz,
+        _BodyStates[stateBase + BODY_PLASTIC + 1].xyz,
+        _BodyStates[stateBase + BODY_PLASTIC + 2].xyz);
+
+    // Float32 rounding decides whether shape matching conserves momentum: velocities come from (x - x~) / h, so
+    // a bias e in a body's mean correction becomes a velocity e / h in every substep, and that adds up. The
+    // corrections are therefore formed from small numbers whose sum is zero up to rounding of their own size:
+    //  - Positions are taken relative to the previous centre `reference`, not to the origin.
+    //  - Each particle's deviation from its previous goal, (x - reference) - R0 r, is small. Pass 1 stores it
+    //    and pass 3 reads it back, so the deviations taken back from the particles are bit for bit those summed
+    //    into the centre; computed again, the compiler contracted the same expression differently (Metal's
+    //    fast math ignores `precise`) and the sums missed each other by about 1e-8 m per substep.
+    //  - The new goals differ from the previous ones by R0 (D r - r), D being the small turn of this solve,
+    //    formed directly by TurnChange.
+    //  - The float offsets sum to M * residue instead of zero (about 1e-9 m); the goals are moved back by
+    //    R residue.
+    //  - The position update itself rounds each particle to its float grid. The mean rounding error is carried
+    //    to the next solve and taken back there (error feedback), so it does not add up either.
+    // Free bodies, 16 substeps of 1/960 s, 2 s at 0.5 m/s and 3 rad/s: formed from x - c, the corrections
+    // changed the momentum by up to 3e-3 of its value, and a body at rest accelerated to 3 mm/s. Now below 4e-5,
+    // with the centre of mass within 0.02 mm of its line, and a body at rest stays within one float step.
+    float3 residue = body.restResidue.xyz;
+    if (plasticBody)
+        residue = mul(plastic, residue);
+
+    // Pass 1: mass and mean deviation; the centre of mass is c = reference + drift + R0 residue.
+    float4 sum = 0.0;
+    for (uint i = t; i < count; i += SM_GROUP_SIZE)
+    {
+        float4 x = _Positions[_BodyParticles[body.particleStart + i]];
+        float m = x.w > 0.0 ? 1.0 / x.w : 0.0;
+        float3 r = _BodyRestOffsets[body.particleStart + i].xyz;
+        if (plasticBody)
+            r = mul(plastic, r);
+        float3 deviation = (x.xyz - reference) - QuatRotate(q, r);
+        _BodyDeviations[body.particleStart + i] = float4(deviation, 0.0);
+        sum += float4(m * deviation, m);
+    }
+    sharedA[t] = sum;
+    sharedB[t] = 0.0;
+    sharedC[t] = 0.0;
+    ReduceShared(t);
+    float4 total = sharedA[0];
+    GroupMemoryBarrierWithGroupSync();
+    if (total.w <= 0.0)
+        return;
+    float3 drift = total.xyz / total.w;
+    float3 shift = drift + QuatRotate(q, residue);
+
+    // Pass 2: A = sum m (x - c) r^T, accumulated as its columns.
+    float3 a0 = 0.0, a1 = 0.0, a2 = 0.0;
+    for (uint j = t; j < count; j += SM_GROUP_SIZE)
+    {
+        float4 x = _Positions[_BodyParticles[body.particleStart + j]];
+        float m = x.w > 0.0 ? 1.0 / x.w : 0.0;
+        float3 r = _BodyRestOffsets[body.particleStart + j].xyz;
+        if (plasticBody)
+            r = mul(plastic, r);
+        float3 d = m * ((x.xyz - reference) - shift);
+        a0 += d * r.x;
+        a1 += d * r.y;
+        a2 += d * r.z;
+    }
+    sharedA[t] = float4(a0, 0.0);
+    sharedB[t] = float4(a1, 0.0);
+    sharedC[t] = float4(a2, 0.0);
+    ReduceShared(t);
+    a0 = sharedA[0].xyz;
+    a1 = sharedB[0].xyz;
+    a2 = sharedC[0].xyz;
+
+    // Every thread finds the same rotation; that costs no more than one thread doing it and saves a barrier.
+    float4 turn = ExtractRotation(a0, a1, a2, q);
+
+    // Compliance per unit mass alpha: the XPBD update of the constraint |x - g| with compliance alpha / m
+    // (XPBD Eq. 18, first iteration) moves a particle by (g - x) / (1 + alpha / h^2); the mass cancels.
+    float h2 = _SubstepDt * _SubstepDt;
+    float stiffness = 1.0 / (1.0 + body.compliance / h2);
+
+    // Goals g = c + R0 D (r - residue), so
+    //     g - x = (drift - deviation) + R0 (D r - r) - R0 (D residue - residue).
+    float3 turnedResidue = QuatRotate(q, TurnChange(turn, residue));
+    float3 carried = _BodyStates[stateBase + BODY_ROUNDING].xyz;
+    float3 rounding = 0.0;
+    // The torque of the last update's errors is taken back by turning the goals by theta = -I^-1 torque about
+    // the centre, I = tr(B) 1 - B being the inertia of the point masses in the rest shape, turned by R0. It
+    // must be that of the points: with the particles' moment as spheres added, the compensation fell 2-3 %
+    // short and a torus moving at 0.5 m/s still picked up 5e-3 rad/s in 2 s (64 substeps); now 1e-6. The 1e-4
+    // of the trace keeps I invertible for a single row of particles, which feels no torque about its axis.
+    float3x3 restMoment = RestMoment(body, plastic);
+    float momentTrace = restMoment[0][0] + restMoment[1][1] + restMoment[2][2];
+    float3 theta = 0.0;
+    if (momentTrace > 0.0)
+    {
+        float3x3 restInertia = (1.0 + 1e-4) * momentTrace * Identity - restMoment;
+        float4 inverseRotation = float4(-q.xyz, q.w);
+        theta = -QuatRotate(q, mul(Inverse(restInertia),
+            QuatRotate(inverseRotation, _BodyStates[stateBase + BODY_TORQUE].xyz)));
+    }
+    float3 torque = 0.0;
+    for (uint k = t; k < count; k += SM_GROUP_SIZE)
+    {
+        uint slot = _BodyParticles[body.particleStart + k];
+        float4 x = _Positions[slot];
+        if (x.w <= 0.0)
+            continue;
+        float3 r = _BodyRestOffsets[body.particleStart + k].xyz;
+        if (plasticBody)
+            r = mul(plastic, r);
+        float3 deviation = _BodyDeviations[body.particleStart + k].xyz;
+        float3 arm = (deviation - drift) + QuatRotate(q, r - residue);   // x - c
+        float3 compensation = cross(theta, arm);
+        float3 delta = ((drift - deviation) + (QuatRotate(q, TurnChange(turn, r)) - turnedResidue)) * stiffness
+            - carried + compensation;
+        // The rounding error of the addition is (moved - x) - delta, with moved - x exact (Sterbenz). Fast math
+        // folds that expression to zero, so both steps are hidden from the compiler.
+        float3 moved = asfloat(asuint(x.xyz + delta) ^ _OpaqueZero);
+        float3 applied = asfloat(asuint(moved - x.xyz) ^ _OpaqueZero);
+        float m = 1.0 / x.w;
+        rounding += m * (applied - delta);
+        // Exact goals exert no torque about c (R^T A is symmetric), so all of it but the compensation is error.
+        torque += m * cross(arm, applied - compensation);
+        _Positions[slot] = float4(moved, x.w);
+    }
+    // Third reduction: the mean rounding error and the error torque, carried to the next solve. Every thread
+    // has read the result of pass 2 before the shared arrays are reused.
+    GroupMemoryBarrierWithGroupSync();
+    sharedA[t] = float4(rounding, 0.0);
+    sharedB[t] = float4(torque, 0.0);
+    sharedC[t] = 0.0;
+    ReduceShared(t);
+    q = normalize(QuatMul(q, turn));
+
+    if (t != 0)
+        return;
+
+    float3x3 rotation = QuatToMatrix(q);
+    float3x3 fit = rotation;
+    if ((body.flags & (BODY_FLAG_SOFT | BODY_FLAG_PLASTIC)) != 0)
+    {
+        float3x3 apq = transpose(float3x3(a0, a1, a2));
+        float3x3 deformation = LinearDeformation(apq, rotation, plastic, body);
+
+        // Rendered shape: the best-fitting linear map after this solve. The particles moved a fraction
+        // `stiffness` towards the rigid goals, which moves the fit by the same fraction towards R.
+        float3x3 rendered = lerp(deformation, rotation, stiffness);
+        if (determinant(rendered) > 0.05)
+            fit = rendered;
+
+        // Plastic flow (Tutorial 5.11.5): stretch beyond the yield in the unrotated frame becomes permanent at
+        // the creep rate, volume-preserving and bounded by plasticMax. Once per substep.
+        if (plasticBody && _LastIteration != 0)
+        {
+            float3x3 stretch = mul(transpose(rotation), deformation);
+            float3x3 strain = 0.5 * (stretch + transpose(stretch)) - Identity;
+            if (FrobeniusNorm(strain) > body.plasticYield)
+            {
+                float3x3 next = mul(Identity + (_SubstepDt * body.plasticCreep) * strain, plastic);
+                float det = determinant(next);
+                if (det > 0.0)
+                {
+                    next /= pow(abs(det), 1.0 / 3.0);   // det > 0; abs() only tells the compiler
+                    float3x3 permanent = next - Identity;
+                    float norm = FrobeniusNorm(permanent);
+                    if (norm > body.plasticMax)
+                        next = Identity + permanent * (body.plasticMax / norm);
+                    _BodyStates[stateBase + BODY_PLASTIC + 0] = float4(next[0], 0.0);
+                    _BodyStates[stateBase + BODY_PLASTIC + 1] = float4(next[1], 0.0);
+                    _BodyStates[stateBase + BODY_PLASTIC + 2] = float4(next[2], 0.0);
+                }
+            }
+        }
+    }
+
+    // Rest space to solver space: p -> c + L Sp (p - restCenter).
+    float3x3 restToSolver = plasticBody ? mul(fit, plastic) : fit;
+    float3 c = reference + shift;
+    float3 translation = c - mul(restToSolver, body.restCenter.xyz);
+    _BodyStates[stateBase + BODY_ROTATION] = q;
+    _BodyStates[stateBase + BODY_CENTER] = float4(c, 0.0);
+    _BodyStates[stateBase + BODY_TRANSFORM + 0] = float4(restToSolver[0], translation.x);
+    _BodyStates[stateBase + BODY_TRANSFORM + 1] = float4(restToSolver[1], translation.y);
+    _BodyStates[stateBase + BODY_TRANSFORM + 2] = float4(restToSolver[2], translation.z);
+    _BodyStates[stateBase + BODY_ROUNDING] = float4(sharedA[0].xyz / total.w, 0.0);
+    _BodyStates[stateBase + BODY_TORQUE] = float4(sharedB[0].xyz, 0.0);
+
+    // For the contacts (BodyInverseMass): inverse mass, inverse inertia of the point masses in solver space, which
+    // is what the fit responds with, and the stiffness of the update. Shape matching is the last step of an
+    // iteration, so the contact counts are reset here for the next one.
+    float3x3 inverseInertia = 0.0;
+    if (momentTrace > 0.0)
+    {
+        float3x3 restInertia = (1.0 + 1e-4) * momentTrace * Identity - restMoment;
+        inverseInertia = mul(mul(rotation, Inverse(restInertia)), transpose(rotation));
+    }
+    _BodyStates[stateBase + BODY_INERTIA] =
+        float4(inverseInertia[0][0], inverseInertia[1][1], inverseInertia[2][2], 1.0 / total.w);
+    _BodyStates[stateBase + BODY_INERTIA_OFF] =
+        float4(inverseInertia[0][1], inverseInertia[0][2], inverseInertia[1][2], stiffness);
+    _BodyContacts[2 * bodyIndex + 0] = 0;
+    _BodyContacts[2 * bodyIndex + 1] = 0;
+}
+
+// Copies the states into a grown buffer.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void CopyStates(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _CopyCount)
+        return;
+    _BodyStates[id.x] = _SourceStates[id.x];
+}

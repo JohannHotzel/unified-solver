@@ -20,6 +20,7 @@ namespace UnifiedSolver
         public const string TriangleMeshesPath = "UnifiedSolver/TriangleMeshes";
         public const string SolverMeshesPath = "UnifiedSolver/SolverMeshes";
         public const string SolverMeshShaderPath = "UnifiedSolver/SolverMesh";
+        public const string ShapeMatchingPath = "UnifiedSolver/ShapeMatching";
 
         public const int ThreadGroupSize = 64;
 
@@ -30,6 +31,9 @@ namespace UnifiedSolver
         public static Shader LoadShader(string path) =>
             Resources.Load<Shader>(path)
             ?? throw new InvalidOperationException($"shader Resources/{path} not found");
+
+        /// <summary>Most thread groups along one dispatch dimension (D3D11 and Metal guarantee 65535).</summary>
+        public const int MaxGroupsPerDimension = 65535;
 
         public static int GroupCount(int threads) => (threads + ThreadGroupSize - 1) / ThreadGroupSize;
     }
@@ -45,6 +49,8 @@ namespace UnifiedSolver
         public static readonly int Velocities = Shader.PropertyToID("_Velocities");
         public static readonly int Phases = Shader.PropertyToID("_Phases");
         public static readonly int Deltas = Shader.PropertyToID("_Deltas");
+        public static readonly int ContactCounts = Shader.PropertyToID("_ContactCounts");
+        public static readonly int CountedContacts = Shader.PropertyToID("_CountedContacts");
         public static readonly int ActiveSlots = Shader.PropertyToID("_ActiveSlots");
         public static readonly int ActiveCount = Shader.PropertyToID("_ActiveCount");
         public static readonly int WriteSlots = Shader.PropertyToID("_WriteSlots");
@@ -117,5 +123,20 @@ namespace UnifiedSolver
         public static readonly int SphereOffsets = Shader.PropertyToID("_SphereOffsets");
         public static readonly int SphereVertexCount = Shader.PropertyToID("_SphereVertexCount");
         public static readonly int WeightRadius = Shader.PropertyToID("_WeightRadius");
+        public static readonly int Bodies = Shader.PropertyToID("_Bodies");
+        public static readonly int BodyParticles = Shader.PropertyToID("_BodyParticles");
+        public static readonly int BodyRestOffsets = Shader.PropertyToID("_BodyRestOffsets");
+        public static readonly int BodyDeviations = Shader.PropertyToID("_BodyDeviations");
+        public static readonly int BodyContacts = Shader.PropertyToID("_BodyContacts");
+        public static readonly int GroundEnabled = Shader.PropertyToID("_GroundEnabled");
+        public static readonly int BodyStates = Shader.PropertyToID("_BodyStates");
+        public static readonly int BodyCount = Shader.PropertyToID("_BodyCount");
+        public static readonly int BodyGroupsX = Shader.PropertyToID("_BodyGroupsX");
+        public static readonly int OpaqueZero = Shader.PropertyToID("_OpaqueZero");
+        public static readonly int SourceStates = Shader.PropertyToID("_SourceStates");
+        public static readonly int CopyCount = Shader.PropertyToID("_CopyCount");
+        public static readonly int ParticleSdf = Shader.PropertyToID("_ParticleSdf");
+        public static readonly int ParticleBodies = Shader.PropertyToID("_ParticleBodies");
+        public static readonly int BodyIndices = Shader.PropertyToID("_BodyIndices");
     }
 }

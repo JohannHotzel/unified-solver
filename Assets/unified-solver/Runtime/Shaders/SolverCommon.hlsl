@@ -80,6 +80,16 @@ float3 FrictionAnchor(float3 stepStart, float3 substepStart, float separationAtS
     return separationAtStepStart <= 0.05 * particleRadius ? stepStart : substepStart;
 }
 
+// Ground plane contact C(x) = n.x + d - r >= 0 of a particle at x that was at xn at the start of the substep.
+// Overlap that already existed then may only be removed at maxDepenetrationStep per substep (Small Steps Eq. 10).
+// Returns the constraint value, negative when violated.
+float GroundConstraint(float4 plane, float3 x, float3 xn, float particleRadius, float maxDepenetrationStep)
+{
+    float separation = dot(plane.xyz, x) + plane.w - particleRadius;
+    float initialOverlap = max(-(dot(plane.xyz, xn) + plane.w - particleRadius), 0.0);
+    return separation + max(initialOverlap - maxDepenetrationStep, 0.0);
+}
+
 // Neighbour grid: the domain is unbounded. Integer cell coordinates are hashed into a table of fixed size, so memory
 // depends on the particle capacity and not on the extent of the simulation. Different cells may share a bucket;
 // that only adds candidates, which BuildNeighbors rejects by comparing cell coordinates.

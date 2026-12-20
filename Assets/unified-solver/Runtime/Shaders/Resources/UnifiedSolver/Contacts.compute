@@ -1,11 +1,23 @@
 // Particle-particle contacts with friction, solved per particle (gather, Flex Alg. 2): every particle walks its
 // neighbour list, sums its own share of each contact correction and writes it once, without atomics. Both partners
-// of a pair evaluate the same contact and apply opposite shares, so momentum is conserved. ApplyDeltas then
-// averages by the number of active contacts (Flex Eq. 12-13).
+// of a pair evaluate the same contact and apply opposite shares. ApplyDeltas then averages by the number of active
+// contacts (Flex Eq. 12-13).
+//
+// Pairs involving a particle of a shape-matched body are solved differently, with impulses: the body's inverse mass
+// at the particle and mass splitting by the number of contacts of the body (see BodyInverseMass in Bodies.hlsl).
+// Both partners compute the same impulse, so the pair conserves momentum. Averaging would not: it divides the two
+// shares of a pair by different counts, which Flex accepts between plain particles (§4.2), but the particles of a
+// rigid body add their errors up coherently: two interpenetrating 4x4x4 cubes, pushed apart for many substeps,
+// flew off together at 2.4 m/s. CountContacts finds the counts first, when there are bodies.
+//
+// Particles of shape-matched bodies carry a sampled signed distance field (Flex §5.1), which decides the contact
+// normal when they meet particles of other bodies or plain particles; see ContactNormal.
 
+#pragma kernel CountContacts
 #pragma kernel SolveContacts
 
 #include "../../SolverCommon.hlsl"
+#include "../../Bodies.hlsl"
 
 StructuredBuffer<float4> _Positions;      // xyz position, w inverse mass
 StructuredBuffer<float4> _PrevPositions;  // positions at the start of the substep (x_n)
@@ -15,6 +27,14 @@ uint _ActiveCount;
 StructuredBuffer<uint> _Neighbors;
 StructuredBuffer<uint> _NeighborCounts;
 RWStructuredBuffer<int> _Deltas;
+StructuredBuffer<float4> _ParticleSdf;     // rest-space gradient, signed distance w < 0; plain particles hold 0
+StructuredBuffer<int> _ParticleBodies;     // body id + 1
+StructuredBuffer<float4> _BodyStates;      // BODY_STATE_STRIDE float4 per body
+RWStructuredBuffer<uint> _ContactCounts;   // active contacts per particle, written by CountContacts
+RWStructuredBuffer<uint> _BodyContacts;    // 2 per body, see BodyContacts.hlsl
+uint _CountedContacts;                     // 1: there are bodies, the counts are valid (see above)
+float4 _GroundPlane;                       // as in Particles.compute
+uint _GroundEnabled;
 
 float _ParticleRadius;
 float _SubstepDt;
@@ -23,6 +43,135 @@ float _StaticFriction;
 float _DynamicFriction;
 float3 _StackUp;           // unit vector against gravity, zero without gravity
 float _StackMassScale;     // k of Flex Eq. 21, in 1/m
+
+#define NO_FIELD 1e30
+
+#include "../../BodyContacts.hlsl"
+
+// Distance field of a particle in solver space: the gradient turned with its body's rotation, and the depth below
+// the body's surface (-phi). Plain particles have no field: zero gradient, depth NO_FIELD.
+void ParticleField(uint slot, out float3 gradient, out float depth)
+{
+    float4 sdf = _ParticleSdf[slot];
+    gradient = 0.0;
+    depth = NO_FIELD;
+    if (sdf.w < 0.0)
+    {
+        uint body = (uint)(_ParticleBodies[slot] - 1);
+        gradient = QuatRotate(_BodyStates[body * BODY_STATE_STRIDE + BODY_ROTATION], sdf.xyz);
+        depth = -sdf.w;
+    }
+}
+
+// Contact between particle i and its neighbour j at distance dist < 2r: returns the direction n in which i is
+// pushed and the constraint value c (negative when violated). Both particles of a pair evaluate the same contact,
+// so they must reach the same n (with opposite signs) and c.
+//
+// Plain spheres: n along x_i - x_j, c = |x_i - x_j| - 2r with the overlap allowance of Small Steps Eq. 10.
+//
+// Bodies (Flex §5.1): the particle nearer to its body's surface, a, provides the normal (Eq. 17): its partner b is
+// pushed out of a's body along a's gradient. Ties go to the lower slot, so both sides agree.
+//  - a is a boundary particle (depth below 2r): it acts as a one-sided sphere (Eq. 20). A partner in front of it
+//    is an ordinary sphere contact. A partner behind it, inside a's body, has its pair direction mirrored at the
+//    surface, so it is pushed back out instead of further in.
+//  - a lies deeper (Eq. 18-19): the bodies interpenetrate, b is pushed out along a's gradient.
+// In both cases of penetration (behind a boundary particle, or at an interior one) the pair is made to separate
+// along the normal at _MaxDepenetrationSpeed, like any overlap that existed at the start of a substep (Small
+// Steps Eq. 10), whatever it did before: an incoming partner is stopped and sent back. The depth of Eq. 18 would
+// be removed within one substep and explode. The sphere overlap cannot measure the progress either: a partner
+// leaving from behind a boundary particle first comes closer to it, so the overlap grows while it moves the right
+// way, and pushing by it sent two interpenetrating boxes apart at 3 m/s instead of 1 m/s.
+// A zero gradient marks the medial axis, whose direction is unknown; such pairs fall back to plain spheres.
+void ContactNormal(float3 xi, float3 xni, float3 gradientI, float depthI, uint slot,
+    float3 xj, float3 xnj, float3 gradientJ, float depthJ, uint other,
+    float dist, float contactDistance, out float3 n, out float c)
+{
+    n = (xi - xj) / dist;
+    float initialOverlap = max(contactDistance - length(xni - xnj), 0.0);
+    float allowedOverlap = max(initialOverlap - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
+    c = dist - contactDistance + allowedOverlap;
+
+    bool iProvides = depthI < depthJ || (depthI == depthJ && slot < other);
+    float depth = iProvides ? depthI : depthJ;
+    // Direction in which i leaves the other particle's body: against its own gradient if it provides the normal.
+    float3 outward = iProvides ? -gradientI : gradientJ;
+    if (depth >= NO_FIELD || all(outward == 0.0))
+        return;
+
+    if (depth < contactDistance)
+    {
+        float side = dot(n, outward);
+        if (side >= 0.0)
+            return;
+        n -= 2.0 * side * outward;
+    }
+    else
+    {
+        n = outward;
+    }
+    c = dot((xi - xni) - (xj - xnj), n) - _MaxDepenetrationSpeed * _SubstepDt;
+}
+
+// Active contact of particle slot (position xi, field gradientI / depthI) with its neighbour other: the pair
+// overlaps and its constraint is violated. Returns the normal and constraint value through n and c.
+bool ActiveContact(uint slot, float3 xi, float3 xni, float3 gradientI, float depthI, uint other,
+    out float3 xj, out float3 xnj, out float3 n, out float c)
+{
+    // No early return: Metal then warns of uninitialised outputs.
+    float contactDistance = 2.0 * _ParticleRadius;
+    xj = _Positions[other].xyz;
+    xnj = xj;
+    n = 0.0;
+    c = 0.0;
+    float dist = length(xi - xj);
+    bool overlaps = dist < contactDistance && dist >= 1e-9;
+    if (overlaps)
+    {
+        // Non-penetration C = |x_ij| - 2r >= 0 (Flex Eq. 22), with normals from the distance fields of bodies.
+        xnj = _PrevPositions[other].xyz;
+        float3 gradientJ;
+        float depthJ;
+        ParticleField(other, gradientJ, depthJ);
+        ContactNormal(xi, xni, gradientI, depthI, slot, xj, xnj, gradientJ, depthJ, other, dist, contactDistance,
+            n, c);
+    }
+    return overlaps && c < 0.0;
+}
+
+// Number of active contacts of every particle, kinematic ones included, as the partners' weights need it.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void CountContacts(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float3 xi = _Positions[slot].xyz;
+    float3 xni = _PrevPositions[slot].xyz;
+    float3 gradientI;
+    float depthI;
+    ParticleField(slot, gradientI, depthI);
+    uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
+    uint contacts = 0;
+    for (uint k = 0; k < neighborCount; k++)
+    {
+        float3 xj, xnj, n;
+        float c;
+        if (ActiveContact(slot, xi, xni, gradientI, depthI, _Neighbors[slot * MAX_NEIGHBORS + k], xj, xnj, n, c))
+            contacts++;
+    }
+    _ContactCounts[slot] = contacts;
+
+    // Bodies count their particles in contact, and their contacts with the ground (the shapes count theirs in
+    // Colliders.compute).
+    if (IsBodyParticle(slot))
+    {
+        CountBodyContacts(slot, BODY_PARTICLE_CONTACTS, contacts > 0 ? 1u : 0u);
+        bool ground = _GroundEnabled != 0 && _Positions[slot].w > 0.0
+            && GroundConstraint(_GroundPlane, xi, xni, _ParticleRadius, _MaxDepenetrationSpeed * _SubstepDt) < 0.0;
+        CountBodyContacts(slot, BODY_WORLD_CONTACTS, ground ? 1u : 0u);
+    }
+}
 
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void SolveContacts(uint3 id : SV_DispatchThreadID)
@@ -37,35 +186,29 @@ void SolveContacts(uint3 id : SV_DispatchThreadID)
 
     float3 xni = _PrevPositions[slot].xyz;
     float contactDistance = 2.0 * _ParticleRadius;
+    float3 gradientI;
+    float depthI;
+    ParticleField(slot, gradientI, depthI);
     uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
+    bool bodyI = _ParticleBodies[slot] != 0;
+    uint countI = max(_ContactCounts[slot], 1u);
 
     float3 delta = 0.0;
     int contacts = 0;
     for (uint k = 0; k < neighborCount; k++)
     {
         uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
-        float4 xj = _Positions[other];
-        float3 d = xi.xyz - xj.xyz;
-        float dist = length(d);
-        if (dist >= contactDistance || dist < 1e-9)
+        float3 xj, xnj, n;
+        float c;
+        if (!ActiveContact(slot, xi.xyz, xni, gradientI, depthI, other, xj, xnj, n, c))
             continue;
+        float invMassJ = _Positions[other].w;
 
-        // Non-penetration C = |x_ij| - 2r >= 0 (Flex Eq. 22). Overlap that existed at the start of the substep may
-        // only be removed at _MaxDepenetrationSpeed (Small Steps Eq. 10).
-        float3 xnj = _PrevPositions[other].xyz;
-        float initialOverlap = max(contactDistance - length(xni - xnj), 0.0);
-        float allowedOverlap = max(initialOverlap - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
-        float c = dist - contactDistance + allowedOverlap;
-        if (c >= 0.0)
-            continue;
-
-        float3 n = d / dist;
         // Stack mass scaling (Flex §5.2, Eq. 21): during contact handling the lower particle acts heavier by
         // e^(k dh), so support propagates up a stack within fewer substeps. Only the height difference of the pair
         // matters, which keeps the factor bounded wherever the pile is.
-        float heightDifference = dot(xj.xyz - xi.xyz, _StackUp);
-        float share = xi.w / (xi.w + xj.w * exp(_StackMassScale * heightDifference));
-        float3 correction = -share * c * n;
+        float heightDifference = dot(xj - xi.xyz, _StackUp);
+        float massScale = exp(_StackMassScale * heightDifference);
 
         // Friction (Flex Eq. 23-25): relative tangential displacement since the friction anchors (see
         // FrictionAnchor). Below the static threshold it is removed completely; above it, it is reduced by at most
@@ -75,18 +218,49 @@ void SolveContacts(uint3 id : SV_DispatchThreadID)
         float3 sj = _StepStart[other].xyz;
         float stepStartSeparation = length(si - sj) - contactDistance;
         float3 relative = (xi.xyz - FrictionAnchor(si, xni, stepStartSeparation, _ParticleRadius))
-            - (xj.xyz - FrictionAnchor(sj, xnj, stepStartSeparation, _ParticleRadius));
+            - (xj - FrictionAnchor(sj, xnj, stepStartSeparation, _ParticleRadius));
         float3 tangential = relative - dot(relative, n) * n;
         float tangentialLength = length(tangential);
         float depth = -c;
-        if (tangentialLength > 0.0)
-        {
-            float3 friction = tangentialLength < _StaticFriction * depth
-                ? tangential
-                : tangential * min(_DynamicFriction * depth / tangentialLength, 1.0);
-            correction -= share * friction;
-        }
 
+        float3 correction;
+        if (_CountedContacts != 0 && (bodyI || IsBodyParticle(other)))
+        {
+            // Impulse with the inverse masses that bodies have at the particles (BodyInverseMass), averaged over
+            // the contacts of the particle that has more, which is the same weight on both sides.
+            uint countJ = max(_ContactCounts[other], 1u);
+            float weight = 1.0 / max(countI, countJ);
+            float normalMass = ContactInverseMass(slot, xi.xyz, xi.w, n, BODY_PARTICLE_CONTACTS)
+                + massScale * ContactInverseMass(other, xj, invMassJ, n, BODY_PARTICLE_CONTACTS);
+            float normalImpulse = depth / normalMass;
+            correction = xi.w * normalImpulse * n;
+            if (tangentialLength > 0.0)
+            {
+                float3 direction = tangential / tangentialLength;
+                float tangentMass = ContactInverseMass(slot, xi.xyz, xi.w, direction, BODY_PARTICLE_CONTACTS)
+                    + massScale * ContactInverseMass(other, xj, invMassJ, direction, BODY_PARTICLE_CONTACTS);
+                float frictionImpulse = tangentialLength / tangentMass;
+                if (!(frictionImpulse < _StaticFriction * normalImpulse))
+                    frictionImpulse = min(_DynamicFriction * normalImpulse, frictionImpulse);
+                correction -= xi.w * frictionImpulse * direction;
+            }
+            correction *= weight;
+        }
+        else
+        {
+            float share = xi.w / (xi.w + invMassJ * massScale);
+            correction = -share * c * n;
+            if (tangentialLength > 0.0)
+            {
+                float3 friction = tangentialLength < _StaticFriction * depth
+                    ? tangential
+                    : tangential * min(_DynamicFriction * depth / tangentialLength, 1.0);
+                correction -= share * friction;
+            }
+            // With counted contacts the averaging is done here, ApplyDeltas only applies the relaxation factor.
+            if (_CountedContacts != 0)
+                correction /= countI;
+        }
         delta += correction;
         contacts++;
     }
@@ -98,6 +272,7 @@ void SolveContacts(uint3 id : SV_DispatchThreadID)
         _Deltas[base + 0] = encoded.x;
         _Deltas[base + 1] = encoded.y;
         _Deltas[base + 2] = encoded.z;
-        _Deltas[base + 3] = contacts;
+        // Counted contacts are weighted already; ApplyDeltas only applies the relaxation factor.
+        _Deltas[base + 3] = _CountedContacts != 0 ? 1 : contacts;
     }
 }

@@ -1,5 +1,6 @@
-// Lit rendering of cloth and ropes for URP. Drawn by SolverCloth and SolverRope with
-// Graphics.RenderPrimitivesIndexed; the vertices come from SolverMeshes.compute (see SolverMesh.hlsl).
+// Lit rendering of cloth, ropes and bodies for URP. Drawn by SolverCloth, SolverRope and SolverBody with
+// Graphics.RenderPrimitivesIndexed; the vertices come from SolverMeshes.compute, or for bodies (SOLVER_BODY) from
+// the rest mesh and the body transforms (see SolverMesh.hlsl).
 // Cloth is drawn double sided: back faces flip the normal, so both sides are lit like the side facing the light.
 Shader "UnifiedSolver/SolverMesh"
 {
@@ -25,6 +26,7 @@ Shader "UnifiedSolver/SolverMesh"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_local _ SOLVER_BODY
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE
             #pragma multi_compile_fragment _ _SHADOWS_SOFT _SHADOWS_SOFT_LOW _SHADOWS_SOFT_MEDIUM _SHADOWS_SOFT_HIGH
 
@@ -83,6 +85,7 @@ Shader "UnifiedSolver/SolverMesh"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_local _ SOLVER_BODY
             #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
 
             #include "../../SolverMesh.hlsl"
@@ -121,6 +124,7 @@ Shader "UnifiedSolver/SolverMesh"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_local _ SOLVER_BODY
 
             #include "../../SolverMesh.hlsl"
 
@@ -145,6 +149,7 @@ Shader "UnifiedSolver/SolverMesh"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_local _ SOLVER_BODY
 
             #include "../../SolverMesh.hlsl"
 

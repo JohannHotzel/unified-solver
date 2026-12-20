@@ -18,6 +18,7 @@ All papers are in [`Assets/unified-solver/Papers/`](Assets/unified-solver/Papers
 | **PBF** | `4_XPBD_Fluids.pdf` | Macklin & Müller 2013, *Position Based Fluids* (despite the file name) |
 | **Tutorial** | `5_PBDTutorial2017-CourseNotes.pdf` | Bender, Müller & Macklin 2017, *A Survey on Position Based Dynamics* |
 | **Flex** | `6_flex.pdf` | Macklin et al. 2014, *Unified Particle Physics for Real-Time Applications* |
+| **Rotation** | `7_stablePolarDecomp.pdf` | Müller et al. 2016, *A Robust Method to Extract the Rotational Part of Deformations* |
 
 ## Design principles
 
@@ -314,20 +315,182 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 - **Coarse meshes are not closed for collisions.** Particles only cover the surface if mesh edges are at most 2r.
 - **End weights are drawn at the particle radius**, so they look small; a larger sphere would pass into the ground.
 
-### Phase 5: Rigid and soft bodies through shape matching
+### Phase 5: Rigid and soft bodies through shape matching ⚠️ (pile acceptance test fails)
 
-- Editor baking: solid voxelization of a mesh; per particle rest offset plus SDF value and gradient (Flex §5, §5.1)
-- Shape matching with a parallel reduction per body and polar decomposition (Flex Eq. 15–16).
-  The body transform is written to a buffer and the mesh is rendered with instancing.
-- SDF contacts against interlocking, with the boundary particle special case (Flex Eq. 17–20)
-- Mass scaling e^(−kh) for stable stacks (Flex Eq. 21): available since phase 2 as `stackMassScale`; tune it for
-  rigid stacks
-- Soft bodies through stiffness < 1 and plasticity (Flex §5.3, Tutorial 5.11.5);
-  later region-based shape matching (Tutorial 5.11.2)
+- [x] Body shapes (`BodyShape`): boxes and rings (torus) built analytically, and solid voxelization of a baked mesh
+  distance field (`FromSdf`) or of any signed distance function (`FromSignedDistance`). Every particle stores its
+  rest offset and the field's value and gradient at its lattice point (Flex §5, §5.1). The lattice spacing is 2r.
+  Voxelization runs when a body is created, not as an editor bake (see open points).
+- [x] Shape matching on the GPU (`ShapeMatching.compute`): one thread group per body, parallel reductions for the
+  centre of mass and A (Flex Eq. 15–16). The rotation is extracted with the iterative method of the Rotation paper,
+  changed in two places (see notes). Linear and angular momentum are conserved up to float rounding.
+- [x] Soft bodies: the goal update uses XPBD compliance per unit mass, so softness does not depend on the substep
+  count or particle size. Plasticity (Flex §5.3, Tutorial 5.11.5): stretch of the best linear fit beyond a yield
+  flows into the rest shape at a creep rate, up to a maximum, keeping the volume.
+- [x] Distance-field contacts against interlocking (Flex Eq. 17–20): the particle nearer to its surface gives the
+  normal, and boundary particles act as one-sided spheres. Penetrating pairs leave at the depenetration speed.
+- [x] New contact model for bodies: impulses with the body's generalized inverse mass at the contact particle and
+  mass splitting. It is used for particle contacts, shape colliders and the ground (see notes).
+- [x] Mass scaling e^(−kh) (Flex Eq. 21, `stackMassScale`) works for body stacks.
+- [x] Rendering: `SolverBodyDrawer` draws all bodies that share a mesh in one instanced call. Each instance reads
+  its transform from the body states on the GPU (`SolverMesh` shader, `SOLVER_BODY`), so nothing is read back.
+  Procedural meshes: `BodyMeshes.Box` and `BodyMeshes.Torus`.
+- [x] Component `SolverBody` (**Unified Solver → Body**):
+  - shape source Box, Mesh or Torus
+  - a grid of copies, optionally with random orientations
+  - initial linear and angular velocity
+  - material: density, compliance, plasticity
+  - `BodyInstance` does the same from code, and `SolverCore.ReadBodyStates` returns the poses
+- [ ] Region-based shape matching (Tutorial 5.11.2) is deferred.
+- [x] Sample scene `Samples/Scenes/05_RigidAndSoftBodies.unity` (R rebuilds):
+  - a tower of 8 boxes
+  - 36 rings dropped into a bin of box colliders
+  - in a second solver, three bunnies: rigid, soft and plastic
 
-**Acceptance:**
-- A 1×1×10 stack comes to rest quickly (Flex Fig. 10)
-- Pile of 1000 non-convex objects (Flex Fig. 9)
+**Acceptance** (bounds fixed before the first run unless stated otherwise):
+- [x] Stack comes to rest (Flex Fig. 10), `Stack_ComesToRest`.
+  - Setup: ten 0.2 m boxes (4 × 4 × 4 particles), 16 substeps, mass scaling k = 5/m.
+  - At 2 s and at 4 s: max speed 0.0002 m/s (bound 0.01), compression 1.82 mm (bound 20), tilt 0.000° (bound 1°),
+    drift 0.01 mm (bound 5).
+  - Without mass scaling: 3.49 mm, so k = 5 halves the compression.
+- [ ] **Pile of 1000 non-convex bodies (Flex Fig. 9), `RingPile_ComesToRestWithoutInterpenetration`: fails.**
+  - Setup: rings of 40 particles on a 10 × 10 × 10 grid with random orientations fall into a box of walls,
+    8 substeps × 1 iteration, 8 s.
+  - Passed: no NaN, rigid deviation 0.000 mm (bound 1), energy max/initial 1.00000 (bound 1.001).
+  - Failed: max speed 0.249 m/s (bound 0.05), and the closest pair of particles of different rings is
+    0.006 · 2r (bound 0.9). Rings interpenetrate (84 k pairs closer than 0.9 · 2r).
+  - The bounds and settings are unchanged. The analysis is below.
+- [x] Further tests:
+  - **Free bodies** keep momentum and spin (boxes 2:1:1 about both axes, an 8:1:1 rod, a torus about both axes;
+    3 rad/s, 0.5 m/s, 2 s).
+    - Spin ratio 0.98165–0.98175. The bound is within 0.5 % of 0.98169, the loss that projecting a linear
+      prediction onto a rigid shape causes.
+    - Momentum error 1·10⁻⁶ to 2·10⁻⁵ (bound 10⁻³). Rigid deviation 1.3·10⁻⁷ m.
+  - **Interpenetrating cubes** (Flex Fig. 6, lattices interleaved):
+    - With distance fields they separate: 1.97 m apart after 2 s, relative speed 1.141 m/s (bound √3), momentum
+      1.6·10⁻⁵.
+    - As plain spheres they stay locked (closest pair 0.030 m).
+  - **Soft cube** squashes by the analytic L g α: ratio 1.0000 / 1.0000 / 0.9999 at 8 / 16 / 32 substeps (bound
+    0.98–1.03).
+  - **Elastic cube** under load and unloaded springs back exactly (loaded gap 130.46 mm, then 150.00 of 150.00 mm).
+  - **Plastic cube** keeps its deformation (loaded 96.28 mm, unloaded 116.75 mm, so it keeps 62 % of the height it
+    lost; bound 50 %), with volume ratio 1.0000.
+  - **Shapes:** box particles and their exact distances, the torus volume, and the voxelized SDF sphere against the
+    analytic one.
+- [x] Play mode `05_RigidAndSoftBodies` (rigid solver at 8 substeps × 4 iterations): no errors or warnings.
+  Screenshots over 14 s show:
+  - the box tower standing (max speed 0)
+  - the rings falling into the bin, nesting and slowly coming to rest (max speed 0.057 m/s at the end)
+  - all three bunnies landing and resting upright: rigid at height 0.575 m, soft at 0.570 m, plastic at 0.547 m
+    (flattened for good by the landing)
+
+**Notes:**
+- **Rotation extraction** (Rotation paper, Müller et al. 2016). Two changes to Eq. 7, measured on free bodies
+  spinning at 3 rad/s:
+  - *Increment solve.* The increment over the previous rotation is solved for, starting from the identity. A
+    warm-started absolute quaternion cannot resolve updates below about 10⁻⁷ rad in float32: a cube kept 97.3 % of
+    its spin instead of 98.2 %.
+  - *Newton step.* The step divides by the Hessian tr(S)·I − S instead of by tr(RᵀA). Eq. 7 removes only
+    s_k / tr(S) of the error per iteration about axis k: a 2:1:1 box kept 93.5 % of its spin after 64 iterations,
+    and a 16:2:2 rod 0 %. The paper's step is still taken where the Hessian is not positive definite.
+  - It replaced the planned polar decomposition: it is simpler and always yields a proper rotation.
+- **Float32 and momentum.** Shape matching moves particles by tiny corrections, and a bias e of the mean correction
+  becomes a velocity e / h every substep. Five measures keep the sums at zero:
+  - positions relative to the previous centre
+  - stored deviations, so the same bits are summed and taken back (Metal ignores `precise`)
+  - the turn of the goals formed from small terms
+  - the residue of the float rest offsets
+  - error feedback of the position rounding and of its torque
+
+  Before these measures, the momentum drifted by 3·10⁻³ and a resting body crept at 3 mm/s. Now the drift is
+  below 4·10⁻⁵.
+- **Contacts with bodies: generalized inverse mass.** Shape matching spreads a correction of one particle over
+  the whole body. In the first implementation (Flex constraint averaging, as for plain particles), a ring of 40
+  particles therefore gave way about 40 times too easily.
+  - Measured: a kinematic particle hitting a ring particle moved it 0.47 of the 5.21 mm needed. Rings falling onto
+    each other at 2 m/s sank in by half a particle in one step, although every contact was found.
+  - The fix: a contact now pushes with the impulse that the body's generalized inverse mass gives,
+    g = 1/M + (a×u)ᵀ I⁻¹ (a×u), as impulse-based rigid body solvers do. It moves its particle by w_i·λ, and shape
+    matching turns that into exactly the rigid motion g·λ. Soft bodies meet (1 − s)·w + s·g.
+  - Measured again: 5.13 of 5.21 mm. Contacts between plain particles are unchanged.
+- **Mass splitting** (Tonge et al. 2012, named in Flex §4.2). Parallel contacts on one body would add up their
+  corrections. Each contact therefore sees the body as if it carried only its share: the rigid part of g is
+  multiplied by the number K of the body's particles in contact.
+  - Without splitting (K = 1), the pile exploded: speeds above 100 m/s and energy ×6–28.
+  - Within one particle, contacts are weighted 1 / max(n_i, n_j), which is symmetric so momentum is kept.
+  - Ground and shape contacts are counted separately from particle contacts, one group after the other (Flex §4.3).
+    Counted together, a ring inside the pile met the ground with a fraction of its weight and sank into it.
+- **Iteration order:** distance → volume → count contacts → particle contacts → shape colliders → ground →
+  shape matching. Shape matching comes last, so bodies leave each iteration exactly rigid. Before, the rigid
+  deviation in the pile was 5.3 mm; now it is 0.
+- **Distance-field contacts are velocity-limited.** A penetrating pair (behind a boundary particle, or at an
+  interior one) is made to separate along the normal at the depenetration speed. Removing the depth of Eq. 18
+  within one substep would explode. The sphere overlap cannot measure progress either: pushing by it sent two
+  interpenetrating boxes apart at 3 m/s instead of 1 m/s.
+- **Soft bodies on the ground sag by about (N/K)·g·α.** N particles rest on K ground contacts, so the bunny
+  (355 particles, a small contact patch) is far softer than its compliance suggests.
+  - At α = 2·10⁻³ the bunny was far too soft.
+  - At 5·10⁻⁵ without damping it bounced back and toppled. That is physical, with no energy gain.
+  - The sample uses 5·10⁻⁵ with damping 1/s.
+- **Sample with two solvers.** Rings and boxes need iterations (8 × 4, see the pile analysis), while soft bodies
+  get stiffer with iterations (see open points). The bunnies therefore run in their own solver at 16 × 1 with
+  damping 1/s.
+
+**Why the pile test fails.**
+- **The cause is not missed contacts.** Rebuilding neighbour lists every substep (1/480 s, 4 iterations) left
+  1228 deep pairs at 8 s, against 1265 with the normal setup.
+- **The cause is the body's response per iteration.** Shape matching is a Jacobi-style projection, and each
+  iteration moves a body only a fraction of the way. For flat, coherent contacts that fraction is about 18 %: mass
+  splitting divides by the number of contacts, and the rotational term of g adds to it. With the velocity-limited
+  depenetration of v_max·h per substep, a stack carries only about 3 rings at 8 × 1.
+  - Stacks of 6 flat rings collapse at 8 × 1, 8 × 2 and 16 × 1, and hold at 8 × 4 and 32 × 1.
+  - With the first (averaging) model they collapse even at 8 × 4 and hold only at 32 × 1.
+  - This is the limitation Flex itself names in §11: "Shape-matching convergence is dependent on the total number
+    of particles in the shape".
+- **Deep pairs (closer than 0.9 · 2r) in the 1000-ring pile at 8 s:**
+
+  | Setting | Deep pairs |
+  |---|---|
+  | Averaging model, 8 × 1 | 28 k (rigid deviation 5.3 mm) |
+  | Impulse model, 8 × 1 | 84 k |
+  | Impulse model, 4 × 2 | 85 k |
+  | Impulse model, 2 × 4 | 92 k |
+  | Impulse model, 8 × 2 | 26.5 k |
+  | Impulse model, 16 × 1 | 26.7 k |
+  | Impulse model, 8 × 4 | 1265 (max speed 0.1–0.25 m/s; averaging model at 8 × 4: 1837) |
+
+  - The remaining pairs at 8 × 4 are mostly merged ring pairs in the lower layers: their centre lines nearly
+    coincide, they are rarely linked, and the cause is not tunnelling.
+  - Energy never rose (max/initial 1.00000).
+  - Flex shows its pile at 2 substeps × 2 iterations but reports no interpenetration measure.
+- **The particle lattice is bumpy.** Ring surfaces are lattices of spheres spaced exactly 2r, and misaligned
+  lattices nest into each other: a 3-ring stack holds with about 7 mm of nesting. Flex reduces bumping with
+  overlap between particles in the rest pose (§5.1, "we ensure some overlap"). That is the most promising next
+  step, together with more iterations for piles.
+- The test keeps its bounds and settings. Passing it at 8 × 1 would need a body response that converges in fewer
+  iterations, for example a global (non-split) solve per body, or rest overlap.
+
+**Redesigned after a first run** (listed for transparency; the reasons are in the test comment):
+- **The interpenetrating-cubes test (Flex Fig. 6).** The first version demanded separation along x, turns below
+  5° and a relative speed of at most 1.1 m/s, on the misreading that Eq. 17 finds the direction of least
+  penetration. In fact it picks the gradient per pair, so pairs on the medial axis, edges and corners push
+  diagonally or sideways.
+- The first run measured a lateral drift of 0.98 m, turns of 50° and 93°, and 1.25 m/s. Flex claims only that the
+  bodies separate instead of locking ("particles on the medial axis are assigned a gradient direction
+  arbitrarily"), which the test now checks: separation, zero momentum and a speed below √3 m/s.
+
+**Open points:**
+- **The pile acceptance test fails** at 8 × 1 (see above). Decide between more iterations for piles, rest overlap,
+  or a better body response.
+- **Iterations above 1 stiffen soft bodies.** The compliant goal update is applied in every iteration without
+  accumulating λ.
+- **Plasticity needs compliance > 0.** A rigid body cannot deform, so it cannot flow either.
+- **No kinematic body particles.** Bodies are fully dynamic; animated bodies have to be colliders.
+- **Spacing exactly 2r**, so resting contacts are bumpy and bodies nest by a few mm (see above).
+- **Voxelization at creation.** It takes a few ms for the bunny. Large meshes or many distinct shapes would want
+  the editor bake planned originally.
+- **No rolling resistance** is modelled.
+- **Soft bodies sag by (N/K)·g·α** and need damping to settle in the sample.
 
 ### Phase 6: Fluids (PBF) and fluid–solid coupling
 
@@ -394,7 +557,7 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 ## Known limitations (from the papers)
 
 - **Shape matching** converges more slowly the more particles a body has; buoyancy is therefore not
-  physically accurate (Flex §11).
+  physically accurate (Flex §11). Measured in phase 5: piles of rigid bodies need several iterations per substep.
 - **Fixed radius:** the size ratio between the smallest and largest feature is about 1:10 (Flex §5).
 - **Collision detection once per step:** fast objects can miss contacts, so the margin is exposed as a parameter.
   Missed contacts are resolved at the depenetration speed in the next step.
@@ -414,8 +577,8 @@ Assets/unified-solver/
     Collision/    neighbour grid, collider shapes, SDF asset and baker
     Particles/    particle state, phase, slot allocator
     Constraints/  constraint types and their GPU storage
-    Actors/       cloth and rope instances, topology, procedural meshes, SolverCloth and SolverRope components
-    Rendering/    particle renderer, cloth and rope mesh drawer
+    Actors/       cloth, rope and body instances, topology, body shapes, procedural meshes, components
+    Rendering/    particle renderer, cloth and rope mesh drawer, instanced body drawer
     Shaders/      HLSL includes; Resources/UnifiedSolver/ holds the shaders loaded at runtime
     Diagnostics/  debug HUD
   Editor/       editor tooling (UnifiedSolver.EditorTools)
