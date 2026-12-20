@@ -563,9 +563,10 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 - [ ] **Buoyancy (Flex Fig. 12), `Balls_FloatOrSinkByTheirDensity`: fails intermittently.**
   - Setup: three rigid balls (radius 0.3 m) of 0.3, 0.6 and 2.0 times the fluid's density, dropped onto a pool
     1 m deep. PBF configuration, 10 s.
-  - It passed in every run up to the full suite below, then failed in 4 of 5 later runs. In the failing runs,
-    the heavy ball rests on fluid particles trapped beneath it: its lowest particle is at 0.116–0.123 m (bound
-    1.5 r = 0.075 m; 0.050–0.064 m when it reaches the ground). The analysis is below. The bounds are unchanged.
+  - It passed in every run up to the full suite below. Later it failed in 4 of 5 runs while the machine was under
+    heavy load from other processes, and in 3 of 6 runs with less load. In the failing runs, the heavy ball rests
+    on fluid particles trapped beneath it: its lowest particle is at 0.116–0.123 m (bound 1.5 r = 0.075 m;
+    0.050–0.071 m when it reaches the ground). The analysis is below. The bounds are unchanged.
   - Results of a passing run:
 
     | Ball | Submerged fraction | Archimedes |
@@ -722,8 +723,8 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
   - But the neighbour grid fills its cells with atomics, so the order in which contributions are summed varies
     from run to run, and with it the last bits of the result. A sinking ball turns such differences into
     different landings.
-  - The test passed consistently until the machine was under heavy load from other processes, which plausibly
-    varies the GPU's scheduling, and so the summation order, more.
+  - Load on the machine does not decide it: the test failed in 4 of 5 runs under heavy load and in 3 of 6 with
+    less load. Both outcomes are about equally likely, and the earlier passes were chance.
 - **Open:** the cause is the model, not the load. A real fluid would drain from under the ball; here a particle in
   the gap between the ball's lattice and the ground stays. Smoother body surfaces (rest overlap, see the phase 5
   notes) or a squeeze-out of fluid between solids would address it. The bounds and settings stay unchanged.
