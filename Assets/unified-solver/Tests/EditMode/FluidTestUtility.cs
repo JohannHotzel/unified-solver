@@ -24,13 +24,17 @@ namespace UnifiedSolver.Tests
             groundPlane = true,
         };
 
-        /// <summary>Four walls around [-halfX, halfX] x [-halfZ, halfZ], from the ground up to height.</summary>
-        public static SolverColliderShape[] Walls(float halfX, float halfZ, float height)
+        /// <summary>
+        /// Four walls around [-halfX, halfX] x [-halfZ, halfZ], from <paramref name="below"/> under the ground up to
+        /// height.
+        /// </summary>
+        public static SolverColliderShape[] Walls(float halfX, float halfZ, float height, float below = 0f)
         {
             const float t = 0.1f;
-            var alongZ = new Vector3(t, 0.5f * height, halfZ + 2f * t);
-            var alongX = new Vector3(halfX + 2f * t, 0.5f * height, t);
-            float y = 0.5f * height;
+            float halfHeight = 0.5f * (height + below);
+            var alongZ = new Vector3(t, halfHeight, halfZ + 2f * t);
+            var alongX = new Vector3(halfX + 2f * t, halfHeight, t);
+            float y = halfHeight - below;
             return new[]
             {
                 Frictionless(SolverColliderShape.Box(101, new Vector3(halfX + t, y, 0f), Quaternion.identity, alongZ)),

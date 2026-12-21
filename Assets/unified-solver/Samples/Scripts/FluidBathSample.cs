@@ -8,8 +8,8 @@ namespace UnifiedSolver.Samples
     /// clear water from one end and dyed water from the other, drawn as a fluid surface
     /// (<see cref="Rendering.FluidSurfaceRenderer"/>) with a colour per fluid. P (a <see cref="FluidViewToggle"/>)
     /// shows the particles instead, R lets the water go again.
-    /// The solver runs the Position Based Fluids configuration of the tests, 240 steps per second, here with 4
-    /// iterations: neighbours are found once per step, so substeps would let particles approach unlisted neighbours.
+    /// The solver runs 2 steps per frame of 1/60 s like PBF's Fig. 1, with 4 density iterations and no substeps:
+    /// neighbours are found once per step, at the positions the particles would reach without constraints.
     /// </summary>
     public sealed class FluidBathSample : MonoBehaviour
     {

@@ -498,13 +498,13 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Solver
   settings:
-    timeStep: 0.004166667
+    timeStep: 0.008333334
     substeps: 1
     iterations: 4
     relaxation: 1
-    maxStepsPerFrame: 8
+    maxStepsPerFrame: 4
     maxParticles: 32768
-    particleRadius: 0.0125
+    particleRadius: 0.011
     gravity: {x: 0, y: -9.81, z: 0}
     wind: {x: 0, y: 0, z: 0}
     damping: 0

@@ -118,6 +118,116 @@ namespace UnifiedSolver.Tests
         }
 
         /// <summary>
+        /// A dam break at PBF's step rate for Fig. 1 (2 steps per frame of 1/60 s), with 4 density iterations per
+        /// step: a water column H = 0.45 m high and 0.5 m long at one end of a tank 1.6 m long and 0.3 m wide,
+        /// r = 1 cm, 3 s, walls 3H high that reach 0.2 m below the ground. The front of a dam break on a dry bed
+        /// moves at most at 2√(gH) = 4.2 m/s (Ritter's solution), so the bounds, checked after every frame, are:
+        ///  - no particle leaves the tank and none rises above 3H;
+        ///  - the 99.9th percentile of the speeds at most 2√(gH), the fastest particle at most 1.5 · 2√(gH);
+        ///  - no energy gain: the total energy never exceeds its initial value by more than 1 % of the potential
+        ///    energy the column releases when it spreads evenly over the floor;
+        ///  - no NaN.
+        /// The densities are reported, not bounded: few iterations leave the fluid compressible.
+        /// Redesigned after a first run, bounds unchanged:
+        ///  - With PBF's 3 iterations at 2 steps per frame (Fig. 1, Table 1), the 22 layers of the column became
+        ///    unstable at their bottom after 0.1 s, also with a softer fluid relaxation.
+        ///  - Walls that end at the ground let particles out. A particle pushed into such a wall deeper than its
+        ///    height above the ground is nearest to the wall's bottom face, which pushes it under the wall (ROADMAP,
+        ///    open follow-ups).
+        /// </summary>
+        [Test]
+        public void DamBreak_TwoStepsPerFrame_ThrowsNoParticles()
+        {
+            const float r = 0.01f;
+            const float height = 0.45f;
+            const float length = 0.5f;
+            const float halfX = 0.8f;
+            const float halfZ = 0.15f;
+            const int frames = 180;
+            const int stepsPerFrame = 2;
+            SolverSettings settings = PbfSettings(16384, r);
+            settings.timeStep = 1f / 120f;
+            settings.iterations = 4;
+            using var core = new SolverCore(settings);
+            core.SetColliders(Walls(halfX, halfZ, 3f * height, below: 0.2f));
+
+            using var fluid = new FluidInstance(core, FluidSettings.Default);
+            Vector3[] column = FluidShapes.Box(new Vector3(-halfX + 0.5f * length, 0.5f * height, 0f),
+                Quaternion.identity, new Vector3(length, height, 2f * halfZ), r);
+            Assert.That(fluid.Add(column, Vector3.zero), Is.True);
+            double frontSpeed = 2.0 * Math.Sqrt(G * height);
+            double spreadHeight = height * length / (2.0 * halfX);
+            double released = column.Length * fluid.ParticleMass * G * 0.5 * (height - spreadHeight);
+
+            var particles = new ParticleState[core.ParticleCapacity];
+            var slots = new List<int>(fluid.Slots);
+            var speeds = new float[slots.Count];
+            core.ReadParticles(particles);
+            double initialEnergy = Energy(particles, slots);
+            double maxEnergy = initialEnergy;
+            Vector4[] planes = GroundAndWalls(halfX, halfZ);
+            float peakPercentile = 0f, fastest = 0f, highest = 0f;
+            int peakFrame = 0, outsideFrames = 0;
+            bool finite = true;
+            var stopwatch = new Stopwatch();
+            for (int frame = 1; frame <= frames; frame++)
+            {
+                stopwatch.Start();
+                for (int s = 0; s < stepsPerFrame; s++)
+                    core.Step();
+                core.ReadParticles(particles);
+                stopwatch.Stop();
+
+                bool inside = true;
+                for (int i = 0; i < slots.Count; i++)
+                {
+                    ParticleState p = particles[slots[i]];
+                    finite &= IsFinite(p.position) && IsFinite(p.velocity);
+                    inside &= Mathf.Abs(p.position.x) <= halfX + 0.01f && Mathf.Abs(p.position.z) <= halfZ + 0.01f &&
+                        p.position.y >= 0f;
+                    highest = Mathf.Max(highest, p.position.y);
+                    speeds[i] = p.velocity.magnitude;
+                }
+                if (!inside)
+                    outsideFrames++;
+                Array.Sort(speeds);
+                float percentile = speeds[(int)Math.Ceiling(0.999 * speeds.Length) - 1];
+                if (percentile > peakPercentile)
+                {
+                    peakPercentile = percentile;
+                    peakFrame = frame;
+                }
+                fastest = Mathf.Max(fastest, speeds[^1]);
+                double energy = Energy(particles, slots);
+                maxEnergy = Math.Max(maxEnergy, energy);
+                if (frame % 30 == 0)
+                {
+                    float[] density = Densities(Positions(particles, slots), null, r, planes: planes);
+                    double compression = 0.0;
+                    foreach (float rho in density)
+                        compression += Mathf.Max(rho - 1f, 0f);
+                    TestContext.WriteLine($"t = {frame / 60f:F1} s: 99.9 % of the speeds below {percentile:F2} m/s, " +
+                        $"fastest {speeds[^1]:F2} m/s, highest particle {highest:F3} m, energy " +
+                        $"{(energy - initialEnergy) / released:F4} released energies, max density {Max(density):F4}, " +
+                        $"mean compression {compression / density.Length:F5}");
+                }
+            }
+
+            TestContext.WriteLine($"{slots.Count} particles, 2√(gH) = {frontSpeed:F2} m/s: 99.9th percentile of the " +
+                $"speeds peaks at {peakPercentile:F2} m/s (t = {peakFrame / 60f:F2} s), fastest {fastest:F2} m/s, " +
+                $"highest particle {highest:F3} m, {outsideFrames} frames with particles outside the tank, " +
+                $"energy gain {(maxEnergy - initialEnergy) / released:F4} released energies, " +
+                $"{stopwatch.Elapsed.TotalMilliseconds / (stepsPerFrame * frames):F2} ms/step");
+
+            Assert.That(finite, Is.True, "NaN");
+            Assert.That(outsideFrames, Is.EqualTo(0), "a particle left the tank");
+            Assert.That(highest, Is.LessThanOrEqualTo(3f * height), "highest particle");
+            Assert.That(peakPercentile, Is.LessThanOrEqualTo(frontSpeed), "99.9th percentile of the speeds");
+            Assert.That(fastest, Is.LessThanOrEqualTo(1.5 * frontSpeed), "fastest particle");
+            Assert.That(maxEnergy - initialEnergy, Is.LessThanOrEqualTo(0.01 * released), "energy gain");
+        }
+
+        /// <summary>
         /// Akinci Fig. 2: a cube of 10³ fluid particles in zero gravity pulls itself into a sphere under surface tension
         /// (γ = 1, the paper's value for water), in the PBF configuration. Bounds after 2 s:
         ///  - round: (largest distance of a particle from the centroid + r) / R_eq at most 1.10, where

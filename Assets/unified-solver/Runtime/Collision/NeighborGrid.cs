@@ -69,7 +69,7 @@ namespace UnifiedSolver
         public GraphicsBuffer NeighborCounts { get; }
 
         /// <summary>
-        /// Records the grid build and the neighbour lists for the current positions. Pairs closer than
+        /// Records the grid build and the neighbour lists for the given positions. Pairs closer than
         /// <paramref name="searchRadius"/> that may interact according to their phases become neighbours; pairs with
         /// a fluid particle already within <paramref name="fluidSearchRadius"/> (its kernel radius plus margin).
         /// </summary>

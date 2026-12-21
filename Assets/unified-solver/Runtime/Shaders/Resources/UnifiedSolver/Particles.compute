@@ -1,7 +1,9 @@
 // Per-particle kernels of a substep (Small Steps Alg. 1): predict, apply averaged constraint deltas, collide with
-// the ground plane and derive velocities. All kernels except WriteParticles run over the active slot list.
+// the ground plane and derive velocities, and the prediction of the whole step for the neighbour search. All kernels
+// except WriteParticles run over the active slot list.
 
 #pragma kernel WriteParticles
+#pragma kernel PredictStep
 #pragma kernel Predict
 #pragma kernel ApplyDeltas
 #pragma kernel ApplyDisplacements
@@ -38,6 +40,9 @@ float _MaxDepenetrationSpeed;
 float _StaticFriction;
 float _DynamicFriction;
 uint _FirstSubstep;
+float _StepDt;                  // length of the whole step
+float _StepVelocityFactor;      // c_v and c_g of PredictStep, see SolverCore.RecordStepPrediction
+float _StepGravityFactor;
 
 // Shape-matched bodies, for the ground contact of their particles (see BodyContacts.hlsl).
 StructuredBuffer<int> _ParticleBodies;
@@ -68,6 +73,27 @@ void WriteParticles(uint3 id : SV_DispatchThreadID)
     _Velocities[slot] = float4(state.velocity, 0.0);
     _Phases[slot] = state.phase;
     ClearDeltas(slot);
+}
+
+// Where the particles would be at the end of the step without constraints, for the neighbour search (Flex Alg. 1
+// and PBF Alg. 1 find neighbours at the predicted positions): the substeps' predictions of Predict summed up,
+// x* = x + c_v v + c_g g for dynamic particles and x + _StepDt v for kinematic ones. Written to _Predicted, which the
+// first substep's Predict overwrites. The velocity change of the aerodynamic forces is left out, because it is not
+// known before the substeps.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void PredictStep(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    float4 x = _Positions[slot];
+    float3 v = _Velocities[slot].xyz;
+    if (x.w > 0.0)
+        x.xyz += v * _StepVelocityFactor + _Gravity * _StepGravityFactor;
+    else
+        x.xyz += v * _StepDt;
+    _Predicted[slot] = x;
 }
 
 // x_n <- x, v~ <- v e^(-c dt) + dt g (dynamic particles only), x~ <- x_n + dt v~. Kinematic particles (w = 0) keep

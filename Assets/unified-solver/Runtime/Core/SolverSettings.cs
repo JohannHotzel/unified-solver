@@ -97,8 +97,8 @@ namespace UnifiedSolver
         public float maxDepenetrationSpeed = DefaultMaxDepenetrationSpeed;
 
         [Tooltip("Extra search distance for particle contacts, in particle radii. Neighbours are found once per step " +
-            "and reused by all substeps, so the margin must cover how far two particles approach each other in one " +
-            "step (Flex §9, Small Steps §4.2).")]
+            "at the positions predicted for its end and reused by all substeps, so the margin must cover how far " +
+            "the constraints move two particles towards each other within one step (Flex §9, Small Steps §4.2).")]
         [Range(0f, MaxCollisionMargin)]
         public float collisionMargin = 0.5f;
 
@@ -158,13 +158,19 @@ namespace UnifiedSolver
         /// <summary>Length of one substep in seconds.</summary>
         public float SubstepDeltaTime => timeStep / substeps;
 
-        /// <summary>Distance below which two particles become contact candidates for a whole step.</summary>
+        /// <summary>
+        /// Distance below which two particles become contact candidates for a whole step, measured at the positions
+        /// predicted for its end.
+        /// </summary>
         public float ContactSearchRadius => particleRadius * (2f + collisionMargin);
 
         /// <summary>Kernel radius h of the fluid density and forces: 4r, twice the rest spacing (Akinci §4).</summary>
         public float FluidKernelRadius => FluidKernelRadiusFactor * particleRadius;
 
-        /// <summary>Distance below which a pair with a fluid particle becomes a neighbour for a whole step.</summary>
+        /// <summary>
+        /// Distance below which a pair with a fluid particle becomes a neighbour for a whole step, measured at the
+        /// positions predicted for its end.
+        /// </summary>
         public float FluidSearchRadius => particleRadius * (FluidKernelRadiusFactor + collisionMargin);
 
         /// <summary>Clamps all values into their valid ranges. NaN or infinity falls back to the default.</summary>

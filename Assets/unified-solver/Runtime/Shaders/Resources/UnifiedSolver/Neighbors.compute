@@ -1,4 +1,5 @@
-// Neighbour search with a sorted hash grid (Flex §9), run once per step on the positions at the start of the step.
+// Neighbour search with a sorted hash grid (Flex §9), run once per step on the positions predicted for its end
+// (PredictStep in Particles.compute).
 // Counting sort: ClearCells -> HashParticles (bucket and rank per particle, counts per bucket) -> exclusive scan of
 // the counts (GpuScan) -> ScatterSorted. BuildNeighbors then stores, per particle, every particle within
 // _SearchRadius that it may interact with, and for pairs with a fluid particle every one within _FluidSearchRadius

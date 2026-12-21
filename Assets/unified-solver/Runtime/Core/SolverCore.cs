@@ -31,6 +31,7 @@ namespace UnifiedSolver
         readonly ComputeShader shapeMatchingKernels;
         readonly ComputeShader fluidKernels;
         readonly int writeKernel;
+        readonly int predictStepKernel;
         readonly int predictKernel;
         readonly int applyDeltasKernel;
         readonly int applyDisplacementsKernel;
@@ -116,6 +117,7 @@ namespace UnifiedSolver
             particleKernels = SolverShaders.LoadCompute(SolverShaders.ParticlesPath);
             distanceKernels = SolverShaders.LoadCompute(SolverShaders.DistanceConstraintsPath);
             writeKernel = particleKernels.FindKernel("WriteParticles");
+            predictStepKernel = particleKernels.FindKernel("PredictStep");
             predictKernel = particleKernels.FindKernel("Predict");
             applyDeltasKernel = particleKernels.FindKernel("ApplyDeltas");
             applyDisplacementsKernel = particleKernels.FindKernel("ApplyDisplacements");
@@ -800,6 +802,7 @@ namespace UnifiedSolver
 
         void BindStepBuffers(CommandBuffer cmd)
         {
+            BindParticleBuffers(cmd, predictStepKernel);
             BindParticleBuffers(cmd, predictKernel);
             BindParticleBuffers(cmd, applyDeltasKernel);
             BindParticleBuffers(cmd, applyDisplacementsKernel);
@@ -1075,21 +1078,25 @@ namespace UnifiedSolver
         }
 
         // One step follows Flex Alg. 1 combined with Small Steps Alg. 1:
-        //   collision detection once (neighbour lists and contacts with a margin, reused by all substeps),
-        //   then per substep: predict → iterations × constraint groups (distance constraints: Gauss-Seidel over graph
-        //   colours; volumes; contacts: Jacobi, averaged, SOR; colliders; ground; shape matching) → update velocities.
+        //   collision detection once at the predicted positions (neighbour lists and contacts with a margin, reused by
+        //   all substeps), then per substep: predict → iterations × constraint groups (distance constraints:
+        //   Gauss-Seidel over graph colours; volumes; contacts: Jacobi, averaged, SOR; colliders; ground; shape
+        //   matching) → update velocities.
         // stepIndex of stepCount: the position of this step in the frame, for the motion of kinematic shapes.
         void RecordStep(CommandBuffer cmd, int stepIndex, int stepCount)
         {
             cmd.BeginSample(SolverProfiling.Step);
 
-            // Neighbour lists are built once per step from the positions at its start. The search radius adds a
-            // margin to the contact distance 2r, so pairs that approach each other during the step are already
-            // listed (Flex §9, Small Steps §4.2). Contacts themselves are evaluated in every substep.
-            // Pairs with a fluid particle are listed out to its kernel radius plus the margin.
+            // Neighbour lists are built once per step at the positions the particles would reach at its end without
+            // constraints (Flex Alg. 1, PBF Alg. 1), so pairs that approach each other during the step are listed
+            // however fast they move. The search radius adds a margin to the contact distance 2r for the corrections
+            // of the constraints within the step (Flex §9, Small Steps §4.2). Contacts themselves are evaluated in
+            // every substep. Pairs with a fluid particle are listed out to its kernel radius plus the margin.
             bool fluids = fluidCount > 0;
             cmd.BeginSample(SolverProfiling.CollisionDetection);
-            grid.RecordBuild(cmd, positions, phases, restPositions, activeSlots, activeCount,
+            if (activeCount > 0)
+                RecordStepPrediction(cmd);
+            grid.RecordBuild(cmd, predicted, phases, restPositions, activeSlots, activeCount,
                 settings.ContactSearchRadius, fluids ? settings.FluidSearchRadius : 0f,
                 RestFilterFactor * 2f * settings.particleRadius);
             cmd.EndSample(SolverProfiling.CollisionDetection);
@@ -1242,6 +1249,30 @@ namespace UnifiedSolver
             }
 
             cmd.EndSample(SolverProfiling.Step);
+        }
+
+        // PredictStep (Particles.compute): the predictions of all substeps summed up. With the substep h and the
+        // velocity decay a = e^(-c h), Predict computes v_k = a v_(k-1) + h g and x_k = x_(k-1) + h v_k, so after n
+        // substeps x_n = x_0 + c_v v_0 + c_g g with c_v = h Σ_(k=1..n) a^k and c_g = h² Σ_(k=1..n) Σ_(j<k) a^j.
+        // Without damping c_v = Δt and c_g = Δt² (n + 1) / (2n).
+        void RecordStepPrediction(CommandBuffer cmd)
+        {
+            float h = settings.SubstepDeltaTime;
+            double decay = Math.Exp(-settings.damping * h);
+            double power = 1.0, geometric = 0.0, velocitySum = 0.0, gravitySum = 0.0;
+            for (int k = 1; k <= settings.substeps; k++)
+            {
+                geometric += power;  // Σ_(j<k) a^j
+                power *= decay;      // a^k
+                velocitySum += power;
+                gravitySum += geometric;
+            }
+            cmd.SetComputeIntParam(particleKernels, ShaderIds.ActiveCount, activeCount);
+            cmd.SetComputeVectorParam(particleKernels, ShaderIds.Gravity, settings.gravity);
+            cmd.SetComputeFloatParam(particleKernels, ShaderIds.StepDt, settings.timeStep);
+            cmd.SetComputeFloatParam(particleKernels, ShaderIds.StepVelocityFactor, (float)(h * velocitySum));
+            cmd.SetComputeFloatParam(particleKernels, ShaderIds.StepGravityFactor, (float)(h * h * gravitySum));
+            cmd.DispatchCompute(particleKernels, predictStepKernel, SolverShaders.GroupCount(activeCount), 1, 1);
         }
 
         // Gauss-Seidel over the colours, then Jacobi with mass splitting for the constraints beyond the colour budget

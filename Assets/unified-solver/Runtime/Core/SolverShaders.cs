@@ -63,6 +63,9 @@ namespace UnifiedSolver
         public static readonly int SubstepDt = Shader.PropertyToID("_SubstepDt");
         public static readonly int Gravity = Shader.PropertyToID("_Gravity");
         public static readonly int VelocityDecay = Shader.PropertyToID("_VelocityDecay");
+        public static readonly int StepDt = Shader.PropertyToID("_StepDt");
+        public static readonly int StepVelocityFactor = Shader.PropertyToID("_StepVelocityFactor");
+        public static readonly int StepGravityFactor = Shader.PropertyToID("_StepGravityFactor");
         public static readonly int Relaxation = Shader.PropertyToID("_Relaxation");
         public static readonly int ParticleRadius = Shader.PropertyToID("_ParticleRadius");
         public static readonly int GroundPlane = Shader.PropertyToID("_GroundPlane");

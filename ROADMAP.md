@@ -37,8 +37,9 @@ These decisions apply to every phase.
    Jacobi with mass splitting (Tonge et al. 2012, Tutorial §6.1.2), which keeps their physical compliance.
    Constraint groups are applied one after another (Flex §4.3).
 3. **One particle radius per solver** (Flex §3). This allows a uniform grid for neighbour search.
-4. **Collision detection once per step**, with a margin. Neighbour lists are reused across all substeps
-   (SmallSteps §4.2, Flex §9).
+4. **Collision detection once per step**, at the predicted positions, with a margin. Neighbour lists are built
+   where the particles would be at the end of the step without constraints (Flex Alg. 1, PBF Alg. 1) and reused
+   across all substeps (SmallSteps §4.2, Flex §9).
 5. **Phase = group id + flags** (self-collide, fluid). The phase decides which contacts are generated (Flex §3).
 6. **GPU data layout:** the neighbour grid sorts particle indices by cell (Flex §9); particle data keeps its slot
    (see the phase 2 notes). Contacts and density are solved per particle (gather, no atomics). Static constraints scatter with fixed-point `InterlockedAdd` (Flex Alg. 2/3).
@@ -60,6 +61,21 @@ and the bounds stay unchanged.
 - **Pile test (phase 5)** fails: rings in a pile of 1000 interpenetrate and do not come to rest at 8 × 1. Possible
   fixes: more iterations for piles, rest overlap, or a better body response.
 - Rest overlap is named for both, so one work package may fix both.
+- **Particles slip under walls that end at the ground** (found in the follow-up after phase 7). A box collider
+  pushes a particle to its nearest face. A particle pushed into a wall deeper than its height above the ground is
+  nearest to the wall's bottom face: the wall pushes it down, the ground pushes it back up, and it slides under the
+  wall. Thin walls flip the same way once a particle passes their middle. In the dam break at 120 steps per second,
+  particles left the tank from the moment the front hit the far wall (3.5 m/s, 3 cm per step). Possible fix: take
+  the contact normal from the position at the start of the substep, where the particle was still outside (like
+  Flex's contact planes), instead of the nearest face of the current position.
+- **3 density iterations at 2 steps per frame are unstable in deep water** (found in the same follow-up). A column
+  0.45 m high (22 layers of r = 1 cm) blew up at its bottom after 0.1 s, with either neighbour search and also with
+  a fluid relaxation of up to 0.3. PBF runs Fig. 1 with 3 iterations; here it takes 4. Candidates: the Spiky
+  kernel in the density (PBF uses Poly6 there), the boundary density of the ground.
+- **Ball drop test (phase 6)** fails now and then: "a particle left the box". When the crater closes (t ≈ 1.25 s),
+  a jet throws single particles at 8–9 m/s up to 5 m high, over the 4 m walls. Measured in 5 runs with each
+  neighbour search, it is the same (fastest 7.9–9.4 m/s before, 7.6–8.9 m/s after; one run each with a particle
+  outside). Open whether the jet is physical (a Worthington jet) or an artefact of the solver.
 
 ## Phases
 
@@ -661,7 +677,9 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
   neighbours push them (two-way coupling).
 - **PBF's configuration runs as steps, not substeps.** PBF runs 4 sub-steps of 10 iterations per frame (§6) and
   recomputes neighbourhoods once per sub-step (§5). Here neighbours are found once per step, so the tests use 240
-  steps per second with 1 substep and 10 iterations, and the README recommends the same.
+  steps per second with 1 substep and 10 iterations, and the README recommends the same. Since the follow-up after
+  phase 7, neighbours are found at the predicted positions, and 120 steps per second with 4 iterations hold a dam
+  break as well.
 - **Fluid contacts are frictionless.** Two fluid particles never have a contact, because the density constraint
   keeps them apart. Fluid against solid particles, colliders and the ground slides; adhesion and viscosity act
   instead.
@@ -984,7 +1002,7 @@ as in Laan. Both papers are in the papers folder.
 
 **Open points:**
 - **Neighbour lists at the start of the step limit small particles** (phase 6 behaviour, found while sizing scene
-  07).
+  07). Resolved after the review, see the follow-up below.
   - A dam break 0.45 m high with r = 0.8 cm, at 2 substeps × 4 iterations per 1/60 s: after 1.5 s, 1 % of the
     particles moved faster than 8.8 m/s (fastest 11.4 m/s), up to 3.5 m high. At 120 steps per second × 10
     iterations the 99th percentile was 7.9 m/s, and even at 240 steps per second the fastest particle reached
@@ -999,6 +1017,84 @@ as in Laan. Both papers are in the papers folder.
 - The refraction fallback at objects in the fluid (see the screenshots above).
 - Only the front surface is shaded. Fluid behind it shows through refraction of the background, not as a second
   surface (a limit of screen-space methods).
+
+#### Follow-up after the review: neighbours at the predicted positions
+
+The first open point above, done after the phase 7 review (2026-12-21) as a work package of its own.
+
+- [x] **Neighbour search at the predicted positions** (Flex Alg. 1, PBF Alg. 1). The new kernel `PredictStep`
+  writes where every particle would be at the end of the step without constraints, and the grid is built there:
+  - dynamic particles: x + c_v v + c_g g, the predictions of all substeps summed up, damping included (without it
+    c_v = Δt and c_g = Δt² (n + 1) / (2n));
+  - kinematic particles: x + Δt v;
+  - the velocity change of the aerodynamic forces is left out, because it is not known before the substeps.
+
+  The margin of 0.5 r now only covers the corrections of the constraints within one step, not the motion.
+- [x] **Acceptance test** `DamBreak_TwoStepsPerFrame_ThrowsNoParticles`, bounds fixed before the first run:
+  - Setup: a dam break at PBF's step rate for Fig. 1 (2 steps per frame of 1/60 s, 1 substep), with 4 density
+    iterations. A column 0.45 m high and 0.5 m long in a tank 1.6 m × 0.3 m, r = 1 cm, 8250 particles, 3 s.
+  - Bounds after every frame:
+    - no particle leaves the tank or rises above 3H;
+    - the 99.9th percentile of the speeds is at most 2√(gH) = 4.2 m/s, the front speed of Ritter's solution;
+    - the fastest particle is at most 6.3 m/s;
+    - the energy never exceeds its initial value by more than 1 % of the released potential energy;
+    - no NaN.
+  - The old neighbour search fails:
+    - 99.9th percentile 7.5 m/s, fastest 10.1 m/s, a particle 2.0 m high;
+    - particles outside in 31 frames;
+    - energy gain 77 % of the released energy, densities up to 1.9.
+  - The new one passes in five runs:
+    - 99.9th percentile 3.54–3.64 m/s, fastest 3.8–4.8 m/s, highest particle 0.71–0.79 m;
+    - nothing outside, no energy gain;
+    - densities up to 1.14 while the column collapses (t = 0.5 s), at most 1.07 from t = 2 s.
+  - **Redesigned after a first run**, bounds unchanged. The first run used PBF's 3 iterations and walls that end at
+    the ground:
+    - old search: 99.9th percentile 10.5 m/s, fastest 12.1 m/s, energy gain 77 %;
+    - new search: 5.8 m/s, 8.5 m/s, 24 %;
+    - both had particles outside from frame 6.
+
+    Two causes besides the neighbour search, both now open follow-ups:
+    - With 3 iterations the column blew up at its bottom after 0.1 s. With 4 to 10 it stays calm.
+    - Particles slipped under the walls. The test's walls now reach 0.2 m below the ground (`Walls(…, below)`).
+  - PBF's dam break configuration (Table 1: 4 steps × 3 iterations per frame) holds the same column with walls on
+    the ground: 99.9th percentile 3.86 m/s, fastest 4.38 m/s, nothing outside, no energy gain (one run).
+- [x] **Full EditMode suite:** 134 passed, 1 skipped, 3 failed:
+  - the phase 5 ring pile (0.054 m/s at rest, bound 0.05);
+  - the phase 6 buoyancy test, intermittent as before;
+  - the phase 6 ball drop: a particle left the box. The same happens with the old search (see open follow-ups).
+- [x] **Scene 07 now runs 120 steps per second with r = 1.1 cm: 17 794 particles** (was 240 and 1.25 cm, 12 096).
+  - Measured on the scene's dam break: both fluids, the bunny, walls on the ground, water 0.3 m high, 4 s, every
+    4th frame.
+  - Other agents were running Unity projects on the machine during the measurement.
+
+  | Search | r | Steps/s | Particles | Max. outside | 99.9 % | Fastest | Solver per 1/60 s |
+  |---|---|---|---|---|---|---|---|
+  | start of step | 1.25 cm | 240 | 12 096 | 7 | 3.3 m/s | 6.1 m/s | 14.7 ms |
+  | start of step | 1.25 cm | 120 | 12 096 | 217 | 11.6 m/s | 13.8 m/s | 7.7 ms |
+  | start of step | 1 cm | 240 | 22 950 | 26 | 4.1 m/s | 20.1 m/s | 29.4 ms |
+  | start of step | 1 cm | 120 | 22 950 | 5167 | 11.3 m/s | 12.3 m/s | 12.5 ms |
+  | predicted | 1.25 cm | 240 | 12 096 | 8–11 | 3.2–3.4 m/s | 5.9–6.0 m/s | 14.1–14.7 ms |
+  | predicted | 1.25 cm | 120 | 12 096 | 2–5 | 3.9–4.2 m/s | 5.4–10.2 m/s | 7.6–7.8 ms |
+  | predicted | 1.1 cm | 120 | 17 794 | 7–10 | 4.5–4.6 m/s | 6.0–6.3 m/s | 7.7–12.0 ms |
+  | predicted | 1 cm | 120 | 22 950 | 6–14 | 4.7 m/s | 7.3–9.9 m/s | 14.3–14.4 ms |
+
+  - **Cost:** half the steps cost half. Twice the particles at 120 steps per second cost the solver as much as
+    before. The surface rendering also grows with the particles, so the scene takes 1.5 times as many.
+  - **Spills:** walls below the ground changed nothing here. What leaves the tub splashes over its 0.55 m rim. With
+    water 0.44 m high, 160–480 particles do at every setting, because a dam break runs up the far wall to about 2H.
+  - **Frame rate:** it varied too much with the load to compare settings in play mode (the old setting ran at 27 and
+    41 fps in two rounds). In the last run the scene ran at 53–124 fps.
+  - **Screenshots** at a time scale of 0.2:
+    - the same spray as before, a little more of it (99.9th percentile 4.5 instead of 3.3 m/s);
+    - the same blocky pixels at thin sheets as at r = 1.25 cm, from the half-resolution buffers.
+
+**Notes:**
+- **The margin stays 0.5 r.** It now only has to cover the corrections within a step. A smaller margin would
+  shorten the fluid's lists, at 0.25 r to (4.25 / 4.5)³ = 84 %. Not tried.
+- **The renderer** reads the lists of the last step. They were built at that step's predicted positions, which
+  differ from the positions after the step only by the corrections.
+- **Pairs that separate fast** can be missing from the list in the first substeps of a step with several substeps.
+  Their motion takes them apart anyway.
 
 ### Phase 8: Gases and diffuse particles
 
@@ -1039,8 +1135,9 @@ as in Laan. Both papers are in the papers folder.
 - **Shape matching** converges more slowly the more particles a body has; buoyancy is therefore not
   physically accurate (Flex §11). Measured in phase 5: piles of rigid bodies need several iterations per substep.
 - **Fixed radius:** the size ratio between the smallest and largest feature is about 1:10 (Flex §5).
-- **Collision detection once per step:** fast objects can miss contacts, so the margin is exposed as a parameter.
-  Missed contacts are resolved at the depenetration speed in the next step.
+- **Collision detection once per step,** at the predicted positions: two particles that the constraints push
+  towards each other by more than the margin within one step meet one step late, and their overlap is resolved at
+  the depenetration speed. The margin is exposed as a parameter.
 - **Jacobi stacks** are soft at low substep counts: support travels one particle per substep (Flex §5.2). Tall
   piles need more substeps or stack mass scaling.
 - **Particles do not rotate**, so granular piles and drums behave like grains with high rolling resistance.

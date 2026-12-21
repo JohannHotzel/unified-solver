@@ -130,8 +130,12 @@ relaxation of the density constraint. A `ParticleRenderer` draws fluid in its ow
 fluid only when bodies and cloth draw themselves. For a liquid surface, see [Fluid rendering](#fluid-rendering).
 
 Tips:
-- **Steps, not substeps.** Neighbours are found once per step, so fluids want short steps: the tests and the
-  sample use a time step of 1/240 s with 1 substep and 10 iterations (Max Steps Per Frame at least 4).
+- **Steps, not substeps.** Neighbours are found once per step, at the positions the particles would reach without
+  constraints, so fluids want steps rather than substeps:
+  - 2 steps per frame of 1/60 s (a time step of 1/120 s, 1 substep) with 4 iterations, as in scene 07, hold a
+    dam break 0.45 m deep;
+  - the density tests use 4 steps with 10 iterations;
+  - with 3 iterations at 2 steps per frame, deep water became unstable.
 - **Surface tension** of Akinci's γ = 1 is meant for millimetre particles. Its accelerations do not shrink with the
   particle size, so centimetre particles want γ ≤ 0.1 (the sample uses 0.05). Stronger tension pulls thin streams
   apart and back into the emitter.
@@ -176,9 +180,10 @@ Tips:
   about 0.25 particles below the surface start to show through.
 - **Half resolution** (the default) is about four times cheaper and smooths further for the same number of
   iterations.
-- **Performance:** the fluid pass is cheaper than the solver. At 240 steps per second, keep a solver step below
-  about 3 ms for 60 fps, or the frame needs more steps than it has time for. Scene 07 runs 12k particles; on the
-  Mac it was developed on, a step with 25k particles takes about 4 ms.
+- **Performance:** the fluid pass is cheaper than the solver, and the solver costs per step. Halving the steps per
+  second halves its cost. Scene 07 runs 17.8k particles at 120 steps per second, which costs the solver less than
+  12k at 240. A frame drops the steps it has no time for, so keep a step well below the frame time divided by the
+  steps per frame.
 
 ## Colliders
 
