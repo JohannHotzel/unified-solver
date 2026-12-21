@@ -31,6 +31,7 @@ namespace UnifiedSolver
         readonly ComputeShader shapeMatchingKernels;
         readonly ComputeShader fluidKernels;
         readonly int writeKernel;
+        readonly int setGasTemperaturesKernel;
         readonly int predictStepKernel;
         readonly int predictKernel;
         readonly int applyDeltasKernel;
@@ -56,6 +57,9 @@ namespace UnifiedSolver
         readonly int fluidVelocityDeltasKernel;
         readonly int applyFluidVelocitiesKernel;
         readonly int drainKernel;
+        readonly int updateGasTemperaturesKernel;
+        readonly int advectDiffuseKernel;
+        readonly int writeDiffuseKernel;
 
         readonly NeighborGrid grid;
         readonly ColliderSet colliders = new();
@@ -84,11 +88,19 @@ namespace UnifiedSolver
         readonly GraphicsBuffer fluidVorticity; // float4: vorticity, w its length
         readonly GraphicsBuffer fluidVelocityDeltas; // float4: velocity change of the fluid forces, per substep
         readonly GraphicsBuffer fluidBoundary;  // float4: density of the shapes at a fluid particle and its gradient
+        readonly GraphicsBuffer gasStates;      // float4: vortex strength of gas (Flex Eq. 31), temperature
+        readonly GraphicsBuffer gasSmoke;       // uint: 1 if a diffuse particle came within h since the drain pass
+        readonly DiffuseParticleSet diffuse;
+        readonly GasHeaterSet heaters = new();
         readonly Vector4[] restPositionsCpu;
         bool restPositionsDirty;
         readonly bool[] kinematic;              // inverse mass 0, as last written; drives the constraint colouring
         readonly bool[] fluid;                  // fluid phase flag, as last written
         int fluidCount;
+        readonly bool[] gas;                    // fluid and gas phase flags, as last written
+        int gasCount;
+        readonly bool[] needsSmoke;             // gas with the needs-smoke flag, as last written
+        int needsSmokeCount;
         readonly DrainSet drains = new();
         readonly int[] writeEpochs;             // drain epoch at the last write of each slot, see ProcessDrained
         readonly List<int> drainedSlots = new();
@@ -117,6 +129,7 @@ namespace UnifiedSolver
             particleKernels = SolverShaders.LoadCompute(SolverShaders.ParticlesPath);
             distanceKernels = SolverShaders.LoadCompute(SolverShaders.DistanceConstraintsPath);
             writeKernel = particleKernels.FindKernel("WriteParticles");
+            setGasTemperaturesKernel = particleKernels.FindKernel("SetGasTemperatures");
             predictStepKernel = particleKernels.FindKernel("PredictStep");
             predictKernel = particleKernels.FindKernel("Predict");
             applyDeltasKernel = particleKernels.FindKernel("ApplyDeltas");
@@ -147,6 +160,9 @@ namespace UnifiedSolver
             fluidVelocityDeltasKernel = fluidKernels.FindKernel("FluidVelocityDeltas");
             applyFluidVelocitiesKernel = fluidKernels.FindKernel("ApplyFluidVelocities");
             drainKernel = fluidKernels.FindKernel("DrainParticles");
+            updateGasTemperaturesKernel = fluidKernels.FindKernel("UpdateGasTemperatures");
+            advectDiffuseKernel = fluidKernels.FindKernel("AdvectDiffuse");
+            writeDiffuseKernel = fluidKernels.FindKernel("WriteDiffuseParticles");
 
             int capacity = settings.maxParticles;
             allocator = new ParticleAllocator(capacity);
@@ -159,6 +175,8 @@ namespace UnifiedSolver
             restPositionsCpu = new Vector4[capacity];
             kinematic = new bool[capacity];
             fluid = new bool[capacity];
+            gas = new bool[capacity];
+            needsSmoke = new bool[capacity];
             writeEpochs = new int[capacity];
 
             positions = CreateBuffer(capacity, 16, "Positions");
@@ -179,6 +197,9 @@ namespace UnifiedSolver
             fluidVorticity = CreateBuffer(capacity, 16, "FluidVorticity");
             fluidVelocityDeltas = CreateBuffer(capacity, 16, "FluidVelocityDeltas");
             fluidBoundary = CreateBuffer(capacity, 16, "FluidBoundary");
+            gasStates = CreateBuffer(capacity, 16, "GasStates");
+            gasSmoke = CreateBuffer(capacity, sizeof(uint), "GasSmoke");
+            diffuse = new DiffuseParticleSet(settings.maxDiffuseParticles);
             grid = new NeighborGrid(capacity);
 
             // GPU memory starts undefined. Clear what kernels may read before a particle is written.
@@ -194,6 +215,8 @@ namespace UnifiedSolver
             fluidVorticity.SetData(zeros4);
             fluidVelocityDeltas.SetData(zeros4);
             fluidBoundary.SetData(zeros4);
+            gasStates.SetData(zeros4);
+            gasSmoke.SetData(new uint[capacity]);
             fluidDensities.SetData(new float[capacity]);
             fluidLambdas.SetData(new float[capacity]);
             phases.SetData(new int[capacity]);
@@ -239,16 +262,30 @@ namespace UnifiedSolver
         /// <summary>Number of allocated particles with the <see cref="ParticlePhase.Fluid"/> flag, as written.</summary>
         public int FluidParticleCount => fluidCount;
 
+        /// <summary>
+        /// Number of allocated particles with both the <see cref="ParticlePhase.Fluid"/> and the
+        /// <see cref="ParticlePhase.Gas"/> flag, as written. They are included in <see cref="FluidParticleCount"/>.
+        /// </summary>
+        public int GasParticleCount => gasCount;
+
+        /// <summary>Size of the pool of diffuse particles, <see cref="SolverSettings.maxDiffuseParticles"/>.</summary>
+        public int DiffuseParticleCapacity => diffuse.Capacity;
+
+        /// <summary>Diffuse particles emitted so far, including those that were replaced or never fit.</summary>
+        public long DiffuseParticlesEmitted => diffuse.EmittedCount;
+
+        public int GasHeaterCount => heaters.Count;
+
         public int DrainCount => drains.Count;
 
         /// <summary>
-        /// Raised with the slots of fluid particles that entered a drain (see <see cref="SetDrains"/>). Drains act on
-        /// the GPU and are read back asynchronously, so this arrives one or a few frames later (or immediately after
-        /// <see cref="ProcessDrainedParticles"/>). Until then, and until their owner frees them, drained particles
-        /// stay allocated but are parked: kinematic, hidden and no longer fluid, far away from everything. Only
-        /// slots that still hold the drained particle are reported: a slot that was written or freed since is not.
-        /// The owner of the particles frees them; <see cref="SolverFluid"/> and <see cref="SolverFluidEmitter"/> do
-        /// this for theirs.
+        /// Raised with the slots of fluid particles that entered a drain (see <see cref="SetDrains"/>), and of gas
+        /// with <see cref="ParticlePhase.NeedsSmoke"/> that no diffuse particle came near during a simulated frame.
+        /// Drains act on the GPU and are read back asynchronously, so this arrives one or a few frames later (or
+        /// immediately after <see cref="ProcessDrainedParticles"/>). Until then, and until their owner frees them,
+        /// drained particles stay allocated but are parked: kinematic, hidden and no longer fluid, far away from
+        /// everything. Only slots that still hold the drained particle are reported: a slot that was written or freed
+        /// since is not. The owner of the particles frees them; <see cref="FluidInstance"/> does this for its own.
         /// </summary>
         public event Action<IReadOnlyList<int>> ParticlesDrained;
 
@@ -276,6 +313,15 @@ namespace UnifiedSolver
         /// <summary>Body states (pose, render transform) by body id, see Bodies.hlsl. Replaced when it grows.</summary>
         internal GraphicsBuffer BodyStateBuffer => shapeMatching.States;
         internal int ActiveCount => activeCount;
+
+        /// <summary>
+        /// The ring of <see cref="DiffuseParticleCapacity"/> diffuse particles (at least one entry), read by the smoke
+        /// renderer. Dead entries have age &gt;= lifetime.
+        /// </summary>
+        internal GraphicsBuffer DiffuseBuffer => diffuse.Buffer;
+
+        /// <summary>Whether a diffuse particle may be alive after the last step: false lets renderers skip work.</summary>
+        internal bool HasDiffuseParticles => diffuse.MayBeAlive(stats.SimulatedTime);
 
         /// <summary>
         /// Advances the clock by <paramref name="deltaTime"/> and runs all steps that are due, up to
@@ -333,6 +379,16 @@ namespace UnifiedSolver
                 {
                     fluid[slot] = false;
                     fluidCount--;
+                }
+                if (gas[slot])
+                {
+                    gas[slot] = false;
+                    gasCount--;
+                }
+                if (needsSmoke[slot])
+                {
+                    needsSmoke[slot] = false;
+                    needsSmokeCount--;
                 }
                 if (restPositionsCpu[slot].w != 0f)
                 {
@@ -526,6 +582,18 @@ namespace UnifiedSolver
                     fluid[slot] = isFluid;
                     fluidCount += isFluid ? 1 : -1;
                 }
+                bool isGas = isFluid && (states[i].phase & ParticlePhase.Gas) != 0;
+                if (gas[slot] != isGas)
+                {
+                    gas[slot] = isGas;
+                    gasCount += isGas ? 1 : -1;
+                }
+                bool isNeedsSmoke = isGas && (states[i].phase & ParticlePhase.NeedsSmoke) != 0;
+                if (needsSmoke[slot] != isNeedsSmoke)
+                {
+                    needsSmoke[slot] = isNeedsSmoke;
+                    needsSmokeCount += isNeedsSmoke ? 1 : -1;
+                }
                 writeEpochs[slot] = drains.Epoch;
             }
 
@@ -635,6 +703,95 @@ namespace UnifiedSolver
         }
 
         /// <summary>
+        /// Replaces the gas heaters: boxes in solver space that heat the gas particles inside them to their temperature
+        /// (Flex §7.2), checked once per step before the gas cools by <see cref="SolverSettings.gasCooling"/>.
+        /// </summary>
+        public void SetGasHeaters(ReadOnlySpan<SolverGasHeaterShape> shapes)
+        {
+            ThrowIfDisposed();
+            heaters.Set(shapes);
+        }
+
+        /// <summary>
+        /// Sets the temperature of gas particles, in [0, 1]: it scales their gravity by -<see
+        /// cref="SolverSettings.gasBuoyancy"/> T. The upload happens immediately; write the particles first, because
+        /// <see cref="WriteParticles"/> resets the temperature and the vortex strength to 0. List each slot at most once.
+        /// </summary>
+        public void SetGasTemperatures(ReadOnlySpan<int> slots, float temperature)
+        {
+            ThrowIfDisposed();
+            if (!(temperature >= 0f && temperature <= 1f))
+                throw new ArgumentOutOfRangeException(nameof(temperature), "the temperature must be in [0, 1]");
+            foreach (int slot in slots)
+            {
+                if (!allocator.IsAllocated(slot))
+                    throw new ArgumentException($"slot {slot} is not allocated", nameof(slots));
+            }
+
+            int n = slots.Length;
+            if (n == 0)
+                return;
+            EnsureWriteCapacity(n);
+            slots.CopyTo(writeSlotsCpu);
+
+            commands.Clear();
+            commands.SetBufferData(writeSlots, writeSlotsCpu, 0, 0, n);
+            commands.SetComputeBufferParam(particleKernels, setGasTemperaturesKernel, ShaderIds.WriteSlots, writeSlots);
+            commands.SetComputeBufferParam(particleKernels, setGasTemperaturesKernel, ShaderIds.GasStates, gasStates);
+            commands.SetComputeIntParam(particleKernels, ShaderIds.WriteCount, n);
+            commands.SetComputeFloatParam(particleKernels, ShaderIds.WriteTemperature, temperature);
+            commands.DispatchCompute(particleKernels, setGasTemperaturesKernel, SolverShaders.GroupCount(n), 1, 1);
+            Graphics.ExecuteCommandBuffer(commands);
+        }
+
+        /// <summary>
+        /// Adds diffuse particles (Flex §7.2.1) to the pool, uploaded with the next step. They live until their age
+        /// reaches their lifetime; when the pool of <see cref="DiffuseParticleCapacity"/> is full, new particles replace
+        /// the oldest.
+        /// </summary>
+        public void EmitDiffuseParticles(ReadOnlySpan<DiffuseParticle> particles)
+        {
+            ThrowIfDisposed();
+            diffuse.Emit(particles, stats.SimulatedTime);
+        }
+
+        /// <summary>
+        /// Reads the whole pool of diffuse particles back from the GPU, in ring order, dead ones included. Synchronous and
+        /// slow: for tests and tools.
+        /// </summary>
+        public void ReadDiffuseParticles(DiffuseParticle[] destination)
+        {
+            ThrowIfDisposed();
+            if (destination == null)
+                throw new ArgumentNullException(nameof(destination));
+            if (destination.Length < diffuse.Capacity)
+                throw new ArgumentException("destination is smaller than the diffuse capacity", nameof(destination));
+            if (diffuse.Capacity > 0)
+                diffuse.Buffer.GetData(destination, 0, 0, diffuse.Capacity);
+        }
+
+        /// <summary>
+        /// Reads the gas state of every slot: xyz the vortex strength (Flex Eq. 31) in 1/s², w the temperature.
+        /// Synchronous and slow: for tests.
+        /// </summary>
+        internal void ReadGasStates(Vector4[] destination)
+        {
+            ThrowIfDisposed();
+            if (destination == null || destination.Length < ParticleCapacity)
+                throw new ArgumentException("destination is smaller than the particle capacity", nameof(destination));
+            gasStates.GetData(destination, 0, 0, ParticleCapacity);
+        }
+
+        /// <summary>Overwrites the gas state of every slot, see <see cref="ReadGasStates"/>. For tests.</summary>
+        internal void WriteGasStates(Vector4[] source)
+        {
+            ThrowIfDisposed();
+            if (source == null || source.Length < ParticleCapacity)
+                throw new ArgumentException("source is smaller than the particle capacity", nameof(source));
+            gasStates.SetData(source, 0, 0, ParticleCapacity);
+        }
+
+        /// <summary>
         /// Waits for the read back of all drained particles so far and raises <see cref="ParticlesDrained"/>.
         /// Simulate does this without waiting; tests call it to be exact.
         /// </summary>
@@ -715,6 +872,10 @@ namespace UnifiedSolver
             fluidVorticity.Release();
             fluidVelocityDeltas.Release();
             fluidBoundary.Release();
+            gasStates.Release();
+            gasSmoke.Release();
+            diffuse.Dispose();
+            heaters.Dispose();
             drains.Dispose();
             distanceConstraints.Dispose();
             triangleMeshes.Dispose();
@@ -732,7 +893,7 @@ namespace UnifiedSolver
 
             bool recorded = RecordUploads(commands);
             bool readBroken = steps > 0 && distanceConstraints.HasBreakable;
-            bool drain = steps > 0 && drains.Count > 0 && fluidCount > 0 && activeCount > 0;
+            bool drain = steps > 0 && (drains.Count > 0 || needsSmokeCount > 0) && fluidCount > 0 && activeCount > 0;
             if (steps > 0)
             {
                 colliders.RecordUpload(commands);
@@ -778,6 +939,8 @@ namespace UnifiedSolver
             bool recorded = distanceConstraints.RecordUpload(cmd, kinematic);
             recorded |= triangleMeshes.RecordUpload(cmd);
             recorded |= shapeMatching.RecordUpload(cmd);
+            recorded |= diffuse.RecordUpload(cmd, fluidKernels, writeDiffuseKernel);
+            heaters.RecordUpload(cmd);
 
             if (restPositionsDirty)
             {
@@ -855,6 +1018,23 @@ namespace UnifiedSolver
                 }
             }
 
+            if (gasCount > 0)
+            {
+                BindFluidBuffers(cmd, updateGasTemperaturesKernel);
+                cmd.SetComputeBufferParam(fluidKernels, updateGasTemperaturesKernel, ShaderIds.GasHeaters,
+                    heaters.Buffer);
+            }
+
+            BindFluidBuffers(cmd, advectDiffuseKernel);
+            cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.DiffuseParticles, diffuse.Buffer);
+            cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.Colliders, colliders.ColliderBuffer);
+            cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.SdfInfos, colliders.SdfInfoBuffer);
+            cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.SdfValues, colliders.SdfValueBuffer);
+            cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.CellStarts, grid.CellStarts);
+            cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.SortedSlots, grid.SortedSlots);
+            cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.StepStart, stepStart);
+            cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.GasSmoke, gasSmoke);
+
             ComputeShader m = shapeMatchingKernels;
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.Positions, positions);
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.Bodies, shapeMatching.Bodies);
@@ -883,6 +1063,7 @@ namespace UnifiedSolver
             cmd.SetComputeBufferParam(f, kernel, ShaderIds.FluidVorticity, fluidVorticity);
             cmd.SetComputeBufferParam(f, kernel, ShaderIds.FluidVelocityDeltas, fluidVelocityDeltas);
             cmd.SetComputeBufferParam(f, kernel, ShaderIds.FluidBoundary, fluidBoundary);
+            cmd.SetComputeBufferParam(f, kernel, ShaderIds.GasStates, gasStates);
             if (kernel == fluidLambdasKernel)
             {
                 // The shapes count in the density (ShapesDensity in Fluids.compute).
@@ -900,6 +1081,7 @@ namespace UnifiedSolver
             BindFluidBuffers(cmd, drainKernel);
             cmd.SetComputeBufferParam(fluidKernels, drainKernel, ShaderIds.Drains, drains.DrainBuffer);
             cmd.SetComputeBufferParam(fluidKernels, drainKernel, ShaderIds.DrainedList, drains.DrainedList);
+            cmd.SetComputeBufferParam(fluidKernels, drainKernel, ShaderIds.GasSmoke, gasSmoke);
             cmd.SetComputeIntParam(fluidKernels, ShaderIds.DrainCount, drains.Count);
             cmd.SetComputeIntParam(fluidKernels, ShaderIds.DrainedListCapacity, DrainSet.ListCapacity);
             cmd.SetComputeIntParam(fluidKernels, ShaderIds.ActiveCount, activeCount);
@@ -973,6 +1155,50 @@ namespace UnifiedSolver
             cmd.SetComputeIntParam(f, ShaderIds.ColliderCount, colliders.Count);
             cmd.SetComputeIntParam(f, ShaderIds.GroundEnabled, settings.groundPlane ? 1 : 0);
             cmd.SetComputeVectorParam(f, ShaderIds.GroundPlane, new Vector4(0f, 1f, 0f, 0f));
+            cmd.SetComputeVectorParam(f, ShaderIds.Gravity, settings.gravity);
+            cmd.SetComputeVectorParam(f, ShaderIds.Wind, settings.wind);
+            cmd.SetComputeFloatParam(f, ShaderIds.GasBuoyancy, settings.gasBuoyancy);
+            cmd.SetComputeFloatParam(f, ShaderIds.GasDrag, settings.gasDrag);
+            cmd.SetComputeFloatParam(f, ShaderIds.GasTurbulence, settings.gasTurbulence);
+            cmd.SetComputeFloatParam(f, ShaderIds.GasCohesion, settings.gasCohesion);
+        }
+
+        // Once per step, before the prediction: gas cools and the heaters heat it (UpdateGasTemperatures).
+        void RecordGasTemperatures(CommandBuffer cmd)
+        {
+            ComputeShader f = fluidKernels;
+            cmd.SetComputeIntParam(f, ShaderIds.ActiveCount, activeCount);
+            cmd.SetComputeIntParam(f, ShaderIds.GasHeaterCount, heaters.Count);
+            cmd.SetComputeFloatParam(f, ShaderIds.GasCoolingFactor, Mathf.Exp(-settings.gasCooling * settings.timeStep));
+            cmd.DispatchCompute(f, updateGasTemperaturesKernel, SolverShaders.GroupCount(activeCount), 1, 1);
+        }
+
+        // Once per step, after the velocity update of its last substep (Flex Alg. 1, steps 24-25): the diffuse
+        // particles move with the fluid around them (AdvectDiffuse). Without particles the grid is stale: the diffuse
+        // particles then only relax towards the wind. stepIndex of stepCount places the step in the frame, for the
+        // poses of the shapes.
+        void RecordAdvectDiffuse(CommandBuffer cmd, bool useGrid, int stepIndex, int stepCount)
+        {
+            ComputeShader f = fluidKernels;
+            double h = settings.FluidKernelRadius;
+            cmd.SetComputeFloatParam(f, ShaderIds.KernelRadius, (float)h);
+            cmd.SetComputeFloatParam(f, ShaderIds.Poly6Coefficient, (float)(315.0 / (64.0 * Math.PI * h * h * h)));
+            cmd.SetComputeIntParam(f, ShaderIds.DiffuseCapacity, diffuse.Capacity);
+            cmd.SetComputeFloatParam(f, ShaderIds.DiffuseDt, settings.timeStep);
+            cmd.SetComputeFloatParam(f, ShaderIds.DiffuseWindDecay, Mathf.Exp(-settings.gasDrag * settings.timeStep));
+            cmd.SetComputeFloatParam(f, ShaderIds.DiffuseSolidDistance, 2f * settings.particleRadius);
+            cmd.SetComputeFloatParam(f, ShaderIds.DiffuseShapeDistance, settings.particleRadius);
+            cmd.SetComputeIntParam(f, ShaderIds.ColliderCount, colliders.Count);
+            cmd.SetComputeFloatParam(f, ShaderIds.ColliderT1, (stepIndex + 1f) / stepCount);
+            useGrid &= grid.CellSize > 0f;
+            cmd.SetComputeIntParam(f, ShaderIds.DiffuseUseGrid, useGrid ? 1 : 0);
+            cmd.SetComputeIntParam(f, ShaderIds.TableSize, grid.TableSize);
+            cmd.SetComputeFloatParam(f, ShaderIds.InvCellSize, useGrid ? 1f / grid.CellSize : 0f);
+            cmd.SetComputeVectorParam(f, ShaderIds.Wind, settings.wind);
+            cmd.SetComputeIntParam(f, ShaderIds.GroundEnabled, settings.groundPlane ? 1 : 0);
+            cmd.SetComputeVectorParam(f, ShaderIds.GroundPlane, new Vector4(0f, 1f, 0f, 0f));
+            cmd.DispatchCompute(f, advectDiffuseKernel, SolverShaders.GroupCount(Math.Max(diffuse.Capacity, 1)), 1,
+                1);
         }
 
         void BindTriangleBuffers(CommandBuffer cmd, int kernel)
@@ -1075,6 +1301,7 @@ namespace UnifiedSolver
             cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.Displacements, displacements);
             cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.ActiveSlots, activeSlots);
             cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.ExternalDeltaV, externalDeltaV);
+            cmd.SetComputeBufferParam(particleKernels, kernel, ShaderIds.GasStates, gasStates);
         }
 
         // One step follows Flex Alg. 1 combined with Small Steps Alg. 1:
@@ -1093,11 +1320,19 @@ namespace UnifiedSolver
             // of the constraints within the step (Flex §9, Small Steps §4.2). Contacts themselves are evaluated in
             // every substep. Pairs with a fluid particle are listed out to its kernel radius plus the margin.
             bool fluids = fluidCount > 0;
+            bool gases = gasCount > 0 && activeCount > 0;
+            bool advectDiffuse = diffuse.Capacity > 0 &&
+                diffuse.MayBeAlive(stats.SimulatedTime + stepIndex * (double)settings.timeStep);
+            if (gases)
+                RecordGasTemperatures(cmd);
+            cmd.SetComputeFloatParam(particleKernels, ShaderIds.GasBuoyancy, settings.gasBuoyancy);
             cmd.BeginSample(SolverProfiling.CollisionDetection);
             if (activeCount > 0)
                 RecordStepPrediction(cmd);
+            // Diffuse particles look up fluid within h and solids around them in the same grid, so its cells cover the
+            // fluid kernel while any live; pairs without fluid are still listed at the contact radius only.
             grid.RecordBuild(cmd, predicted, phases, restPositions, activeSlots, activeCount,
-                settings.ContactSearchRadius, fluids ? settings.FluidSearchRadius : 0f,
+                settings.ContactSearchRadius, fluids || advectDiffuse ? settings.FluidSearchRadius : 0f,
                 RestFilterFactor * 2f * settings.particleRadius);
             cmd.EndSample(SolverProfiling.CollisionDetection);
 
@@ -1158,8 +1393,12 @@ namespace UnifiedSolver
                 cmd.SetComputeFloatParam(shapeMatchingKernels, ShaderIds.SubstepDt, h);
                 if (fluids)
                     SetFluidParameters(cmd, h);
-                bool fluidNormalsOrVorticity = settings.surfaceTension > 0f || settings.vorticityConfinement > 0f;
-                bool fluidForces = fluidNormalsOrVorticity || settings.fluidViscosity > 0f || settings.adhesion > 0f;
+                // Baroclinic turbulence needs the vortex strengths; gas cohesion has no curvature term, no normals.
+                bool gasTurbulence = gases && settings.gasTurbulence > 0f;
+                bool fluidNormalsOrVorticity = settings.surfaceTension > 0f || settings.vorticityConfinement > 0f ||
+                    gasTurbulence;
+                bool fluidForces = fluidNormalsOrVorticity || settings.fluidViscosity > 0f || settings.adhesion > 0f ||
+                    (gases && (settings.gasDrag > 0f || settings.gasCohesion > 0f));
 
                 cmd.BeginSample(SolverProfiling.Substeps);
                 for (int substep = 0; substep < settings.substeps; substep++)
@@ -1233,8 +1472,14 @@ namespace UnifiedSolver
 
                     cmd.DispatchCompute(particleKernels, updateVelocitiesKernel, particleGroups, 1, 1);
 
+                    // Diffuse particles take the velocity of the step's end, before the fluid forces change it (Flex
+                    // Alg. 1, steps 24-26).
+                    if (advectDiffuse && substep == settings.substeps - 1)
+                        RecordAdvectDiffuse(cmd, useGrid: true, stepIndex, stepCount);
+
                     // Velocity forces of the fluid after the velocity update (PBF Alg. 1, lines 20-22): XSPH
-                    // viscosity, vorticity confinement, surface tension and adhesion (Akinci et al. 2013).
+                    // viscosity, vorticity confinement, surface tension and adhesion (Akinci et al. 2013), and the
+                    // drag and baroclinic turbulence of gas (Flex Eq. 29-32).
                     if (fluids && fluidForces)
                     {
                         if (fluidNormalsOrVorticity)
@@ -1246,6 +1491,10 @@ namespace UnifiedSolver
                     }
                 }
                 cmd.EndSample(SolverProfiling.Substeps);
+            }
+            else if (advectDiffuse)
+            {
+                RecordAdvectDiffuse(cmd, useGrid: false, stepIndex, stepCount);
             }
 
             cmd.EndSample(SolverProfiling.Step);
@@ -1269,6 +1518,7 @@ namespace UnifiedSolver
             }
             cmd.SetComputeIntParam(particleKernels, ShaderIds.ActiveCount, activeCount);
             cmd.SetComputeVectorParam(particleKernels, ShaderIds.Gravity, settings.gravity);
+            cmd.SetComputeFloatParam(particleKernels, ShaderIds.GasBuoyancy, settings.gasBuoyancy);
             cmd.SetComputeFloatParam(particleKernels, ShaderIds.StepDt, settings.timeStep);
             cmd.SetComputeFloatParam(particleKernels, ShaderIds.StepVelocityFactor, (float)(h * velocitySum));
             cmd.SetComputeFloatParam(particleKernels, ShaderIds.StepGravityFactor, (float)(h * h * gravitySum));

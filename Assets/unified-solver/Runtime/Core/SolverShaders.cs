@@ -25,6 +25,8 @@ namespace UnifiedSolver
         public const string FluidAnisotropyPath = "UnifiedSolver/FluidAnisotropy";
         public const string FluidSmoothingPath = "UnifiedSolver/FluidSmoothing";
         public const string FluidSurfacePath = "UnifiedSolver/FluidSurface";
+        public const string SmokePath = "UnifiedSolver/Smoke";
+        public const string SmokeSpritesPath = "UnifiedSolver/SmokeSprites";
 
         public const int ThreadGroupSize = 64;
 
@@ -172,5 +174,29 @@ namespace UnifiedSolver
         public static readonly int DrainedListCapacity = Shader.PropertyToID("_DrainedListCapacity");
         public static readonly int ParkSpacing = Shader.PropertyToID("_ParkSpacing");
         public static readonly int FluidColor = Shader.PropertyToID("_FluidColor");
+        public static readonly int GasStates = Shader.PropertyToID("_GasStates");
+        public static readonly int GasSmoke = Shader.PropertyToID("_GasSmoke");
+        public static readonly int GasBuoyancy = Shader.PropertyToID("_GasBuoyancy");
+        public static readonly int GasDrag = Shader.PropertyToID("_GasDrag");
+        public static readonly int GasTurbulence = Shader.PropertyToID("_GasTurbulence");
+        public static readonly int GasCohesion = Shader.PropertyToID("_GasCohesion");
+        public static readonly int GasHeaters = Shader.PropertyToID("_GasHeaters");
+        public static readonly int GasHeaterCount = Shader.PropertyToID("_GasHeaterCount");
+        public static readonly int GasCoolingFactor = Shader.PropertyToID("_GasCoolingFactor");
+        public static readonly int WriteTemperature = Shader.PropertyToID("_WriteTemperature");
+        public static readonly int DiffuseParticles = Shader.PropertyToID("_DiffuseParticles");
+        public static readonly int DiffuseCapacity = Shader.PropertyToID("_DiffuseCapacity");
+        public static readonly int DiffuseDt = Shader.PropertyToID("_DiffuseDt");
+        public static readonly int DiffuseWindDecay = Shader.PropertyToID("_DiffuseWindDecay");
+        public static readonly int DiffuseSolidDistance = Shader.PropertyToID("_DiffuseSolidDistance");
+        public static readonly int DiffuseShapeDistance = Shader.PropertyToID("_DiffuseShapeDistance");
+        public static readonly int DiffuseWrites = Shader.PropertyToID("_DiffuseWrites");
+        public static readonly int DiffuseWriteCount = Shader.PropertyToID("_DiffuseWriteCount");
+        public static readonly int DiffuseWriteStart = Shader.PropertyToID("_DiffuseWriteStart");
+        public static readonly int DiffuseUseGrid = Shader.PropertyToID("_DiffuseUseGrid");
+        public static readonly int CellStarts = Shader.PropertyToID("_CellStarts");
+        public static readonly int SortedSlots = Shader.PropertyToID("_SortedSlots");
+        public static readonly int TableSize = Shader.PropertyToID("_TableSize");
+        public static readonly int InvCellSize = Shader.PropertyToID("_InvCellSize");
     }
 }

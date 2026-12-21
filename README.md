@@ -33,6 +33,10 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
      early, P switches between the fluid surface and the particles, R rebuilds.
    - `07_FluidRendering`: a bunny taking a bath (PBF Fig. 1), with clear water and dyed water released from both
      ends of the tub, drawn as a fluid surface. P switches to the particles, R lets the water go again.
+   - `08_SmokeRoom`: a room filled with air and a hot plate on its floor. The smoke rises in a column and spreads
+     under the ceiling (Flex Fig. 14/15). P shows the gas particles, R starts again.
+   - `09_SmokeAndCloth`: a jet of hot gas from a pipe and a cloth that swings down through it and knocks over a
+     tower of cubes (Flex Fig. 16). P shows the gas particles, R starts again.
 3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
    `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
 
@@ -184,6 +188,45 @@ Tips:
   second halves its cost. Scene 07 runs 17.8k particles at 120 steps per second, which costs the solver less than
   12k at 240. A frame drops the steps it has no time for, so keep a step well below the frame time divided by the
   steps per frame.
+
+## Gases and smoke
+
+A gas is a fluid with **Gas** on in its fluid settings (Flex §7.2). It fills space without a liquid surface, and it
+is drawn by the smoke it carries: diffuse particles that move with the gas's velocity and have no mass.
+
+- **Closed rooms:** fill the room with **Unified Solver → Fluid** (Gas on, temperature 0), and add **Unified Solver
+  → Gas Heater**. The heater is a box that heats the gas inside it and releases smoke into it.
+- **Open plumes:** **Unified Solver → Gas Emitter** emits hot gas with smoke from a disc along its forward axis.
+  The interior of the disc leaves faster than the gas around it. The gas is removed after its lifetime, and with
+  **Remove Without Smoke** (on by default) also wherever no smoke reached it during a frame (Flex §7.2.2).
+- **Drawing:** add **Unified Solver → Smoke Renderer** to the solver. It sorts the smoke back to front and draws it
+  as soft sprites that grow and fade over their lifetime, lit by the main light through a shadow map of the smoke
+  itself (Flex §7.2.4). Like the fluid surface, it needs no renderer feature. Set the solver's `ParticleRenderer`
+  to draw all particles but fluid, or disable it.
+
+The solver settings hold the gas parameters:
+- **Gas Buoyancy** b: gas at temperature T feels −b·T times gravity, so cold gas floats and hot gas rises. A negative
+  value makes a heavy gas that sinks.
+- **Gas Cooling:** the rate at which the temperature falls.
+- **Gas Drag** (Flex Eq. 29): gas at a free surface relaxes towards the wind at this rate.
+- **Gas Turbulence** (Flex Eq. 30–32): where hot gas borders cold gas or free air, gravity winds up vortices that
+  roll up the edges of a plume.
+- **Gas Cohesion:** weak cohesion that keeps an open plume dense enough to carry its smoke.
+- **Max Diffuse Particles:** the size of the smoke pool. When it is full, new smoke replaces the oldest.
+
+The smoke renderer's settings are colour, opacity at birth, size and growth over the lifetime, the extinction of the
+light in the smoke, the softness where smoke meets the scene, and the resolutions of the shadow map and of the smoke
+buffer. Under the hood the components use `GasEmitter` and `SmokeSource`. `SolverCore.EmitDiffuseParticles` and
+`ReadDiffuseParticles` work on the smoke directly.
+
+Tips:
+- **Steps:** scenes 08 and 09 use Flex's smoke configuration, 2 steps of 1/120 s per frame with 6 iterations.
+- **Smoke costs about as much as the gas:** 65 536 smoke particles take about as long per step as 16 384 gas
+  particles.
+- **Removal without smoke needs enough smoke.** A low smoke rate thins out the plume. Leave it off for gas that fills
+  a closed room.
+- **Drag stops jets.** Flex's drag of 50/s stops a jet of 1.5 m/s within about 0.3 m. Lower it for jets that should
+  travel further.
 
 ## Colliders
 

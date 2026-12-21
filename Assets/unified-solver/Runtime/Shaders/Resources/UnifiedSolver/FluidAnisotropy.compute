@@ -100,7 +100,8 @@ void Anisotropy(uint3 id : SV_DispatchThreadID)
     uint base = slot * 4;
     int phase = _Phases[slot];
     float3 xi = _Positions[slot].xyz;
-    if (!IsFluid(phase) || (phase & PHASE_HIDDEN) != 0)
+    // Gas is drawn as smoke, not as a liquid surface.
+    if (!IsFluid(phase) || IsGas(phase) || (phase & PHASE_HIDDEN) != 0)
     {
         _Ellipsoids[base] = float4(xi, 0.0);
         _Ellipsoids[base + 1] = 0.0;
@@ -121,7 +122,7 @@ void Anisotropy(uint3 id : SV_DispatchThreadID)
     {
         uint j = _Neighbors[slot * MAX_NEIGHBORS + k];
         int phaseJ = _Phases[j];
-        if (!IsFluid(phaseJ) || (phaseJ & PHASE_HIDDEN) != 0)
+        if (!IsFluid(phaseJ) || IsGas(phaseJ) || (phaseJ & PHASE_HIDDEN) != 0)
             continue;
         float3 d = _Positions[j].xyz - xi;
         float distanceSq = dot(d, d);

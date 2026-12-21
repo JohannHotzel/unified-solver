@@ -19,6 +19,7 @@ Shader "Hidden/UnifiedSolver/FluidSurface"
     #define PHASE_GROUP_MASK 0x000fffff
     #define PHASE_FLUID (1 << 21)
     #define PHASE_HIDDEN (1 << 22)
+    #define PHASE_GAS (1 << 23)
     #define FLUID_MAX_APPEARANCES 8
 
     float4x4 _FluidProjMatrix;   // camera projection, not flipped
@@ -243,7 +244,7 @@ Shader "Hidden/UnifiedSolver/FluidSurface"
                 uint slot = _ActiveSlots[instanceID];
                 int phase = _Phases[slot];
                 o.positionCS = float4(0.0, 0.0, 0.0, 1.0);
-                if ((phase & PHASE_FLUID) == 0 || (phase & PHASE_HIDDEN) != 0)
+                if ((phase & PHASE_FLUID) == 0 || (phase & (PHASE_HIDDEN | PHASE_GAS)) != 0)
                     return o;
 
                 float3 c = mul(_SolverToView, float4(_Positions[slot].xyz, 1.0)).xyz;

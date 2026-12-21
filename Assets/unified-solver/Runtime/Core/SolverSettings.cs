@@ -34,6 +34,12 @@ namespace UnifiedSolver
         public const float MaxArtificialPressure = 1f;
         public const float MaxSolidPressure = 4f;
         public const float MaxFluidRelaxation = 10f;
+        public const float MaxGasBuoyancy = 10f;
+        public const float MaxGasCooling = 100f;
+        public const float MaxGasDrag = 1000f;
+        public const float MaxGasTurbulence = 1000f;
+        // AdvectDiffuse runs one thread per diffuse particle in a one-dimensional dispatch of at most 65535 groups.
+        public const int MaxDiffuseParticleCapacity = 1 << 21;
 
         /// <summary>Kernel radius of the fluid in particle radii: h = 2 d for the rest spacing d = 2r (Akinci §4).</summary>
         public const float FluidKernelRadiusFactor = 4f;
@@ -67,6 +73,11 @@ namespace UnifiedSolver
         [Tooltip("Size of the particle pool. Read when the solver is created; changes apply after re-enabling it.")]
         [Min(1)]
         public int maxParticles = 65536;
+
+        [Tooltip("Size of the pool of diffuse particles: smoke drawn as points that the fluid carries along " +
+            "(Flex §7.2.1). When it is full, new ones replace the oldest. Read when the solver is created.")]
+        [Min(0)]
+        public int maxDiffuseParticles = 65536;
 
         [Tooltip("Radius of every particle in metres. One radius per solver keeps neighbour search simple (Flex §3).")]
         [Range(MinParticleRadius, MaxParticleRadius)]
@@ -155,6 +166,37 @@ namespace UnifiedSolver
         [Range(0f, MaxFluidRelaxation)]
         public float fluidRelaxation = 0.01f;
 
+        [Header("Gases")]
+        [Tooltip("Upward acceleration of hot gas in units of gravity (Flex §7.2.1 reduces the gravity of gas " +
+            "particles by a parameter α). A gas particle at temperature T feels −b·T times gravity: cold gas floats " +
+            "where it is, hot gas rises. 1 is smoke about twice as hot as the air around it. Negative values make a " +
+            "heavy gas that sinks.")]
+        [Range(-MaxGasBuoyancy, MaxGasBuoyancy)]
+        public float gasBuoyancy = 0.5f;
+
+        [Tooltip("Rate in 1/s at which gas loses its temperature, T ← T·e^(−rate·Δt). 0 keeps it hot.")]
+        [Range(0f, MaxGasCooling)]
+        public float gasCooling = 0f;
+
+        [Tooltip("Drag k in 1/s of gas against the air around it (Flex Eq. 29): its velocity relaxes towards the " +
+            "wind at the rate k·(1 − ρ/ρ0), so only gas at a free surface feels it. Diffuse particles away from any " +
+            "fluid relax towards the wind at the full rate. Flex uses 50.")]
+        [Range(0f, MaxGasDrag)]
+        public float gasDrag = 50f;
+
+        [Tooltip("Baroclinic turbulence β in 1/s (Flex Eq. 30–32): where hot gas borders cold gas or free air, " +
+            "gravity winds up vortices that then drive the flow, rolling up the edges of a rising plume. Flex " +
+            "combines it with a high drag. 0 disables it.")]
+        [Range(0f, MaxGasTurbulence)]
+        public float gasTurbulence = 0f;
+
+        [Tooltip("Cohesion γ between gas particles: the cohesion force of Akinci et al. 2013 (Eq. 1–2) that liquids " +
+            "get from Surface Tension, without its surface-area term, which would push a gas surface apart. Weak " +
+            "cohesion keeps an open plume dense enough to carry its smoke (Flex §7.2.2). The force scales with the " +
+            "gas's density: at 1.2 kg/m³ it pulls a flat surface inwards with about 0.07·γ m/s². 0 disables it.")]
+        [Range(0f, MaxSurfaceTension)]
+        public float gasCohesion = 0f;
+
         /// <summary>Length of one substep in seconds.</summary>
         public float SubstepDeltaTime => timeStep / substeps;
 
@@ -182,6 +224,7 @@ namespace UnifiedSolver
             relaxation = float.IsNaN(relaxation) ? 1f : Mathf.Clamp(relaxation, MinRelaxation, MaxRelaxation);
             maxStepsPerFrame = Mathf.Clamp(maxStepsPerFrame, 1, MaxStepsLimit);
             maxParticles = Mathf.Clamp(maxParticles, 1, MaxParticleCapacity);
+            maxDiffuseParticles = Mathf.Clamp(maxDiffuseParticles, 0, MaxDiffuseParticleCapacity);
             particleRadius = float.IsNaN(particleRadius)
                 ? 0.05f
                 : Mathf.Clamp(particleRadius, MinParticleRadius, MaxParticleRadius);
@@ -204,6 +247,11 @@ namespace UnifiedSolver
             artificialPressure = Clamp(artificialPressure, 0f, MaxArtificialPressure, 0f);
             solidPressure = Clamp(solidPressure, 0f, MaxSolidPressure, 1f);
             fluidRelaxation = Clamp(fluidRelaxation, 0f, MaxFluidRelaxation, 0.01f);
+            gasBuoyancy = Clamp(gasBuoyancy, -MaxGasBuoyancy, MaxGasBuoyancy, 0.5f);
+            gasCooling = Clamp(gasCooling, 0f, MaxGasCooling, 0f);
+            gasDrag = Clamp(gasDrag, 0f, MaxGasDrag, 50f);
+            gasTurbulence = Clamp(gasTurbulence, 0f, MaxGasTurbulence, 0f);
+            gasCohesion = Clamp(gasCohesion, 0f, MaxSurfaceTension, 0f);
         }
 
         static bool IsFinite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);

@@ -21,7 +21,26 @@ namespace UnifiedSolver
         [Range(0, ParticlePhase.GroupMask)]
         public int group;
 
+        [Tooltip("Gas (Flex §7.2): the fluid fills space without a liquid surface. Its gravity scales with its " +
+            "temperature (Gas Buoyancy in the solver settings), it feels drag against the air at free surfaces, " +
+            "baroclinic turbulence and its own cohesion. It is drawn by the smoke it carries, not as a liquid.")]
+        public bool gas;
+
+        [Tooltip("Temperature of new gas particles, 0 (cold: weightless) to 1 (hot: rises). Heaters raise it, " +
+            "the solver's Gas Cooling lowers it. Ignored for liquids.")]
+        [Range(0f, 1f)]
+        public float temperature;
+
+        [Tooltip("Gas only: a gas particle near which no smoke (diffuse) particle came, within the kernel radius, " +
+            "during a simulated frame leaves the simulation as if it entered a drain (Flex §7.2.2), so an open plume " +
+            "has gas only where its smoke is. Needs smoke dense enough to reach every gas particle. Leave off for " +
+            "gas that fills a closed room.")]
+        public bool removeWithoutSmoke;
+
         public static FluidSettings Default => new() { density = 1000f, group = 3 };
+
+        /// <summary>Hot gas of the density of air, emitted at temperature 1.</summary>
+        public static FluidSettings Smoke => new() { density = 1.2f, group = 4, gas = true, temperature = 1f };
 
         internal void Validate()
         {
@@ -29,22 +48,24 @@ namespace UnifiedSolver
                 throw new ArgumentOutOfRangeException(nameof(density), density, "density must be positive");
             if (group < 0 || group > ParticlePhase.GroupMask)
                 throw new ArgumentOutOfRangeException(nameof(group), group, "group out of range");
+            if (!(temperature >= 0f && temperature <= 1f))
+                throw new ArgumentOutOfRangeException(nameof(temperature), temperature, "temperature must be in [0, 1]");
         }
     }
 
     /// <summary>
-    /// Fluid particles in a <see cref="SolverCore"/> that belong together: a body of water, or what an emitter
+    /// Fluid particles in a <see cref="SolverCore"/> that belong together: a body of water or gas, or what an emitter
     /// released. Particles are added in batches and removed again by drains (<see cref="SolverCore.ParticlesDrained"/>),
-    /// which this class handles for its own particles. Dispose frees all of them. Used by the
-    /// <see cref="SolverFluid"/> and <see cref="SolverFluidEmitter"/> components; usable on its own from code and
-    /// tests.
+    /// which this class handles for its own particles, or by <see cref="Remove"/>. Dispose frees all of them. Used by
+    /// the <see cref="SolverFluid"/>, <see cref="SolverFluidEmitter"/> and <see cref="SolverGasEmitter"/> components;
+    /// usable on its own from code and tests.
     /// </summary>
     public sealed class FluidInstance : IDisposable
     {
         readonly SolverCore core;
         readonly List<int> slots = new();
         readonly Dictionary<int, int> indexOfSlot = new();
-        readonly List<int> drainedOwn = new();
+        readonly List<int> taken = new();
         bool disposed;
 
         public FluidInstance(SolverCore core, FluidSettings settings)
@@ -54,7 +75,8 @@ namespace UnifiedSolver
             Settings = settings;
             float spacing = 2f * core.Settings.particleRadius;
             ParticleMass = settings.density * spacing * spacing * spacing;
-            Phase = ParticlePhase.Make(settings.group, ParticlePhase.Fluid);
+            Phase = ParticlePhase.Make(settings.group, ParticlePhase.Fluid | (settings.gas ? ParticlePhase.Gas : 0) |
+                (settings.gas && settings.removeWithoutSmoke ? ParticlePhase.NeedsSmoke : 0));
             core.ParticlesDrained += OnParticlesDrained;
         }
 
@@ -76,21 +98,33 @@ namespace UnifiedSolver
         /// <summary>Particles removed by drains so far.</summary>
         public long DrainedCount { get; private set; }
 
+        /// <summary>Particles removed by <see cref="Remove"/> so far.</summary>
+        public long RemovedCount { get; private set; }
+
         /// <summary>Raised after drained particles of this instance were freed, with how many.</summary>
         public event Action<int> Drained;
 
         /// <summary>
-        /// Adds particles at <paramref name="positions"/> (solver space) moving with <paramref name="velocity"/>.
-        /// Adds all or none: returns false if the particle pool has no room for all of them.
+        /// Adds particles at <paramref name="positions"/> (solver space) moving with <paramref name="velocity"/>; gas at
+        /// the temperature of the settings. Adds all or none: returns false if the particle pool has no room for all of
+        /// them.
         /// </summary>
-        public bool Add(ReadOnlySpan<Vector3> positions, Vector3 velocity)
+        public bool Add(ReadOnlySpan<Vector3> positions, Vector3 velocity) =>
+            Add(positions, velocity, positions.Length == 0 ? Span<int>.Empty : new int[positions.Length]);
+
+        /// <summary>
+        /// <see cref="Add(ReadOnlySpan{Vector3}, Vector3)"/> that also writes the slots of the new particles to
+        /// <paramref name="addedSlots"/>, which must be as long as <paramref name="positions"/>.
+        /// </summary>
+        public bool Add(ReadOnlySpan<Vector3> positions, Vector3 velocity, Span<int> addedSlots)
         {
             ThrowIfDisposed();
             int n = positions.Length;
+            if (addedSlots.Length != n)
+                throw new ArgumentException("addedSlots must be as long as positions", nameof(addedSlots));
             if (n == 0)
                 return true;
-            var newSlots = new int[n];
-            if (!core.TryAllocateParticles(newSlots))
+            if (!core.TryAllocateParticles(addedSlots))
                 return false;
 
             var states = new ParticleState[n];
@@ -99,21 +133,38 @@ namespace UnifiedSolver
                 states[i] = new ParticleState(positions[i], inverseMass, Phase) { velocity = velocity };
             try
             {
-                core.WriteParticles(newSlots, states);
+                core.WriteParticles(addedSlots, states);
+                if (Settings.gas && Settings.temperature > 0f)
+                    core.SetGasTemperatures(addedSlots, Settings.temperature);
             }
             catch
             {
-                core.FreeParticles(newSlots);
+                core.FreeParticles(addedSlots);
                 throw;
             }
 
-            foreach (int slot in newSlots)
+            foreach (int slot in addedSlots)
             {
                 indexOfSlot[slot] = slots.Count;
                 slots.Add(slot);
             }
             AddedCount += n;
             return true;
+        }
+
+        /// <summary>
+        /// Frees those of <paramref name="toRemove"/> that are particles of this instance; others, for example ones a
+        /// drain took already, are skipped. Returns how many were removed.
+        /// </summary>
+        public int Remove(ReadOnlySpan<int> toRemove)
+        {
+            ThrowIfDisposed();
+            int removed = TakeOwn(toRemove);
+            if (removed == 0)
+                return 0;
+            core.FreeParticles(taken.ToArray());
+            RemovedCount += removed;
+            return removed;
         }
 
         public void Dispose()
@@ -132,23 +183,35 @@ namespace UnifiedSolver
         // Frees the drained particles that are ours.
         void OnParticlesDrained(IReadOnlyList<int> drained)
         {
-            drainedOwn.Clear();
+            taken.Clear();
             foreach (int slot in drained)
-            {
-                if (!indexOfSlot.TryGetValue(slot, out int index))
-                    continue;
-                int last = slots[^1];
-                slots[index] = last;
-                indexOfSlot[last] = index;
-                slots.RemoveAt(slots.Count - 1);
-                indexOfSlot.Remove(slot);
-                drainedOwn.Add(slot);
-            }
-            if (drainedOwn.Count == 0)
+                TakeOwn(slot);
+            if (taken.Count == 0)
                 return;
-            core.FreeParticles(drainedOwn.ToArray());
-            DrainedCount += drainedOwn.Count;
-            Drained?.Invoke(drainedOwn.Count);
+            core.FreeParticles(taken.ToArray());
+            DrainedCount += taken.Count;
+            Drained?.Invoke(taken.Count);
+        }
+
+        // Takes the given slots that are ours out of the list into taken and returns how many.
+        int TakeOwn(ReadOnlySpan<int> candidates)
+        {
+            taken.Clear();
+            foreach (int slot in candidates)
+                TakeOwn(slot);
+            return taken.Count;
+        }
+
+        void TakeOwn(int slot)
+        {
+            if (!indexOfSlot.TryGetValue(slot, out int index))
+                return;
+            int last = slots[^1];
+            slots[index] = last;
+            indexOfSlot[last] = index;
+            slots.RemoveAt(slots.Count - 1);
+            indexOfSlot.Remove(slot);
+            taken.Add(slot);
         }
 
         void ThrowIfDisposed()

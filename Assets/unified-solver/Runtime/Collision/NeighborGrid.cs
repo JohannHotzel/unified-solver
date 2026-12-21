@@ -57,6 +57,9 @@ namespace UnifiedSolver
 
         public int TableSize { get; }
 
+        /// <summary>Edge of the cells of the last build: the 27 cells around a point cover this distance.</summary>
+        public float CellSize { get; private set; }
+
         public GraphicsBuffer CellStarts { get; }
         public GraphicsBuffer ParticleCells { get; }
         public GraphicsBuffer ParticleRanks { get; }
@@ -87,6 +90,7 @@ namespace UnifiedSolver
 
             // Cells as large as the largest search radius, so the 27 cells around a particle cover it.
             float cellSize = Mathf.Max(searchRadius, fluidSearchRadius);
+            CellSize = cellSize;
             int particleGroups = SolverShaders.GroupCount(activeCount);
             cmd.SetComputeIntParam(shader, TableSizeId, TableSize);
             cmd.SetComputeIntParam(shader, ShaderIds.ActiveCount, activeCount);

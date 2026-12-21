@@ -29,6 +29,12 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/unified-solver/Samples/Scenes/07_FluidRendering.unity
     guid: e4a61ce4e26c644e3aee633a3c44e7fe
+  - enabled: 1
+    path: Assets/unified-solver/Samples/Scenes/08_SmokeRoom.unity
+    guid: 6675eeb1d12ed4a8f83c0b29b493cace
+  - enabled: 1
+    path: Assets/unified-solver/Samples/Scenes/09_SmokeAndCloth.unity
+    guid: 14ee856d9803c4878909412b95701e8a
   m_configObjects:
     com.unity.input.settings.actions: {fileID: -944628639613478452, guid: 052faaac586de48259a63d0c4782560b, type: 3}
   m_UseUCBPForAssetBundles: 0

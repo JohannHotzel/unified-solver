@@ -22,6 +22,8 @@ namespace UnifiedSolver
         SolverColliderShape[] shapes = new SolverColliderShape[16];
         SolverDrainShape[] drains = new SolverDrainShape[4];
         int pushedDrains;
+        SolverGasHeaterShape[] heaters = new SolverGasHeaterShape[4];
+        int pushedHeaters;
 
         public SolverSettings Settings => settings;
 
@@ -57,6 +59,7 @@ namespace UnifiedSolver
 
             Core = new SolverCore(settings);
             pushedDrains = 0;
+            pushedHeaters = 0;
             CoreCreated?.Invoke(Core);
         }
 
@@ -73,6 +76,7 @@ namespace UnifiedSolver
 
             PushColliders();
             PushDrains();
+            PushHeaters();
 
             if (stepRequested)
             {
@@ -114,6 +118,20 @@ namespace UnifiedSolver
                 drains[i] = active[i].GetShape(transform);
             Core.SetDrains(drains.AsSpan(0, active.Count));
             pushedDrains = active.Count;
+        }
+
+        // The same for every enabled SolverGasHeater.
+        void PushHeaters()
+        {
+            var active = SolverGasHeater.Active;
+            if (active.Count == 0 && pushedHeaters == 0)
+                return;
+            if (heaters.Length < active.Count)
+                heaters = new SolverGasHeaterShape[Mathf.NextPowerOfTwo(active.Count)];
+            for (int i = 0; i < active.Count; i++)
+                heaters[i] = active[i].GetShape(transform);
+            Core.SetGasHeaters(heaters.AsSpan(0, active.Count));
+            pushedHeaters = active.Count;
         }
 
         void OnValidate() => settings?.Validate();

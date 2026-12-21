@@ -1,0 +1,363 @@
+// Smoke rendering, the GPU side before the sprites are drawn (Flex §7.2.4: "we sort smoke particles according to
+// depth from camera and render them as point sprites. Light transmission effects are approximated by rendering
+// particles as opaque points into a shadow map and treating the light-space depth delta as input to an exponential
+// scattering function."). Recorded by UnifiedSolver.Rendering.SmokePipeline per camera, in world space:
+//   ClearBounds    empty light-space bounds
+//   SmokeKeys      a key per entry of the diffuse ring, back to front, and the light-space bounds of the live ones
+//   SortLocal      bitonic sort of the (key, index) pairs in blocks of SORT_BLOCK, in shared memory
+//   SortGlobal     one compare-exchange step across blocks
+//   SortMerge      the steps within the blocks of one merge stage
+//   ShadowClear    the shadow map to "no smoke"
+//   ShadowSplat    every live particle as a point: the nearest light depth per texel
+//   ShadowFilterX  min filter of the particles' radius along x, then
+//   ShadowFilterY  along y: the points become opaque squares of the sprite's size
+//   SmokeShade     transmission of the light to every particle, exp(-extinction * depth of smoke in front of it),
+//                  averaged over the sprite's footprint in the map (percentage-closer filtering)
+#pragma kernel ClearBounds
+#pragma kernel SmokeKeys
+#pragma kernel SortLocal
+#pragma kernel SortGlobal
+#pragma kernel SortMerge
+#pragma kernel ShadowClear
+#pragma kernel ShadowSplat
+#pragma kernel ShadowFilterX
+#pragma kernel ShadowFilterY
+#pragma kernel SmokeShade
+
+#define THREAD_GROUP_SIZE 64
+#define SORT_BLOCK 512              // pairs sorted in shared memory by one group of SORT_BLOCK / 2 threads
+#define HIDDEN_KEY 0xffffffffu      // dead, or not in front of the camera: sorted last and not drawn
+#define MAX_SHADOW_RADIUS 8         // texels of the min filter
+
+// Mirrors UnifiedSolver.DiffuseParticle.
+struct DiffuseParticle
+{
+    float3 position;
+    float age;
+    float3 velocity;
+    float lifetime;
+};
+
+StructuredBuffer<DiffuseParticle> _DiffuseParticles;
+uint _DiffuseCapacity;
+uint _SortCount;                     // pairs: a power of two >= _DiffuseCapacity and >= SORT_BLOCK
+float4x4 _SolverToWorld;
+float4x4 _WorldToView;               // view space looks down -z: eye depth is -z
+float _MinEyeDepth;                  // particles at a smaller eye depth are not drawn
+float4 _LightRight;                  // light space: xyz basis, forward along the light's rays
+float4 _LightUp;
+float4 _LightForward;
+RWStructuredBuffer<uint2> _SortPairs;      // key, index into the ring
+RWStructuredBuffer<uint> _LightBounds;     // ordered floats: min of u, v, w, then max of u, v, w
+uint _ShadowSize;                    // texels per side
+float _ShadowRadius;                 // world radius of a particle in the shadow map
+RWStructuredBuffer<uint> _ShadowMap;       // ordered light depth of the nearest smoke per texel
+RWStructuredBuffer<uint> _ShadowTemp;
+RWStructuredBuffer<float> _SmokeLight;     // transmission per ring entry
+float _Extinction;                   // per metre of smoke between the light and a particle
+uint _SortK;                         // size of the bitonic sequences being merged
+uint _SortJ;                         // distance of the compared pairs
+
+// Floats as unsigned integers in the same order, for atomic min and max: negative floats reversed below the positive.
+uint OrderedFromFloat(float f)
+{
+    uint u = asuint(f);
+    return (u & 0x80000000u) != 0 ? ~u : u | 0x80000000u;
+}
+
+float FloatFromOrdered(uint u)
+{
+    return asfloat((u & 0x80000000u) != 0 ? u & 0x7fffffffu : ~u);
+}
+
+bool IsAlive(DiffuseParticle p)
+{
+    return p.age < p.lifetime;
+}
+
+float3 WorldPosition(DiffuseParticle p)
+{
+    return mul(_SolverToWorld, float4(p.position, 1.0)).xyz;
+}
+
+float3 LightSpace(float3 world)
+{
+    return float3(dot(world, _LightRight.xyz), dot(world, _LightUp.xyz), dot(world, _LightForward.xyz));
+}
+
+// Lower corner of the shadow map in light space and the side of its square texels: the map covers the larger extent
+// of the bounds, so a texel is square.
+void ShadowFrame(out float2 origin, out float texel)
+{
+    float2 lo = float2(FloatFromOrdered(_LightBounds[0]), FloatFromOrdered(_LightBounds[1]));
+    float2 hi = float2(FloatFromOrdered(_LightBounds[3]), FloatFromOrdered(_LightBounds[4]));
+    float extent = max(max(hi.x - lo.x, hi.y - lo.y), 1e-6);
+    // Half a texel of room on either side, so the extreme particles fall inside.
+    texel = extent / max((float)_ShadowSize - 1.0, 1.0);
+    origin = lo - 0.5 * texel;
+}
+
+int2 ShadowTexel(float2 uv, float2 origin, float texel)
+{
+    return clamp(int2(floor((uv - origin) / texel)), 0, (int)_ShadowSize - 1);
+}
+
+// Empty bounds before SmokeKeys (a kernel: uploads into buffers the GPU writes have lost those writes on Metal). One
+// thread per entry: one thread writing all six in an unrolled loop left entry 1 unwritten on Metal.
+[numthreads(8, 1, 1)]
+void ClearBounds(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < 6)
+        _LightBounds[id.x] = id.x < 3 ? 0xffffffffu : 0u;
+}
+
+// Light-space bounds of the group's live particles, reduced in shared memory and merged with one atomic each.
+groupshared uint3 boundsMin[THREAD_GROUP_SIZE];
+groupshared uint3 boundsMax[THREAD_GROUP_SIZE];
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void SmokeKeys(uint3 id : SV_DispatchThreadID, uint3 thread : SV_GroupThreadID)
+{
+    uint i = id.x;
+    uint t = thread.x;
+    uint key = HIDDEN_KEY;
+    uint3 lo = 0xffffffffu;
+    uint3 hi = 0u;
+    if (i < _DiffuseCapacity)
+    {
+        DiffuseParticle p = _DiffuseParticles[i];
+        if (IsAlive(p))
+        {
+            float3 world = WorldPosition(p);
+            float eyeDepth = -mul(_WorldToView, float4(world, 1.0)).z;
+            // Larger eye depths give smaller keys: an ascending sort draws back to front.
+            if (eyeDepth > _MinEyeDepth)
+                key = ~OrderedFromFloat(eyeDepth);
+            float3 light = LightSpace(world);
+            lo = uint3(OrderedFromFloat(light.x), OrderedFromFloat(light.y), OrderedFromFloat(light.z));
+            hi = lo;
+        }
+    }
+    if (i < _SortCount)
+        _SortPairs[i] = uint2(key, i);
+
+    boundsMin[t] = lo;
+    boundsMax[t] = hi;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = THREAD_GROUP_SIZE / 2; stride > 0; stride >>= 1)
+    {
+        if (t < stride)
+        {
+            boundsMin[t] = min(boundsMin[t], boundsMin[t + stride]);
+            boundsMax[t] = max(boundsMax[t], boundsMax[t + stride]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (t == 0 && boundsMin[0].x != 0xffffffffu)
+    {
+        uint3 groupMin = boundsMin[0];
+        uint3 groupMax = boundsMax[0];
+        uint previous;
+        InterlockedMin(_LightBounds[0], groupMin.x, previous);
+        InterlockedMin(_LightBounds[1], groupMin.y, previous);
+        InterlockedMin(_LightBounds[2], groupMin.z, previous);
+        InterlockedMax(_LightBounds[3], groupMax.x, previous);
+        InterlockedMax(_LightBounds[4], groupMax.y, previous);
+        InterlockedMax(_LightBounds[5], groupMax.z, previous);
+    }
+}
+
+// Total order of the pairs: by key, then by index, so the result does not depend on the order of the steps.
+bool Greater(uint2 a, uint2 b)
+{
+    return a.x > b.x || (a.x == b.x && a.y > b.y);
+}
+
+// Index of the first element of pair t among the pairs (i, i + j) whose bit j of i is clear.
+uint PairStart(uint t, uint j)
+{
+    return 2u * j * (t / j) + (t % j);
+}
+
+groupshared uint2 sortBlock[SORT_BLOCK];
+
+// Compare-exchange of the pair at local index i, i + j within the block starting at base, for stage k: ascending
+// where bit k of the global index is clear, as in the bitonic network.
+void CompareInBlock(uint base, uint i, uint j, uint k)
+{
+    uint l = i + j;
+    uint2 a = sortBlock[i];
+    uint2 b = sortBlock[l];
+    bool ascending = ((base + i) & k) == 0;
+    if (Greater(a, b) == ascending)
+    {
+        sortBlock[i] = b;
+        sortBlock[l] = a;
+    }
+}
+
+// All stages k <= SORT_BLOCK: every block ends sorted, alternately ascending and descending.
+[numthreads(SORT_BLOCK / 2, 1, 1)]
+void SortLocal(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint base = group.x * SORT_BLOCK;
+    uint t = thread.x;
+    sortBlock[t] = _SortPairs[base + t];
+    sortBlock[t + SORT_BLOCK / 2] = _SortPairs[base + t + SORT_BLOCK / 2];
+    GroupMemoryBarrierWithGroupSync();
+    for (uint k = 2; k <= SORT_BLOCK; k <<= 1)
+    {
+        for (uint j = k >> 1; j > 0; j >>= 1)
+        {
+            CompareInBlock(base, PairStart(t, j), j, k);
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+    _SortPairs[base + t] = sortBlock[t];
+    _SortPairs[base + t + SORT_BLOCK / 2] = sortBlock[t + SORT_BLOCK / 2];
+}
+
+// Stage _SortK, step _SortJ >= SORT_BLOCK: pairs in different blocks.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void SortGlobal(uint3 id : SV_DispatchThreadID)
+{
+    uint t = id.x;
+    if (t >= _SortCount / 2)
+        return;
+    uint i = PairStart(t, _SortJ);
+    uint l = i + _SortJ;
+    uint2 a = _SortPairs[i];
+    uint2 b = _SortPairs[l];
+    bool ascending = (i & _SortK) == 0;
+    if (Greater(a, b) == ascending)
+    {
+        _SortPairs[i] = b;
+        _SortPairs[l] = a;
+    }
+}
+
+// Stage _SortK, the steps j < SORT_BLOCK, which stay within the blocks.
+[numthreads(SORT_BLOCK / 2, 1, 1)]
+void SortMerge(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    uint base = group.x * SORT_BLOCK;
+    uint t = thread.x;
+    sortBlock[t] = _SortPairs[base + t];
+    sortBlock[t + SORT_BLOCK / 2] = _SortPairs[base + t + SORT_BLOCK / 2];
+    GroupMemoryBarrierWithGroupSync();
+    for (uint j = SORT_BLOCK >> 1; j > 0; j >>= 1)
+    {
+        CompareInBlock(base, PairStart(t, j), j, _SortK);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    _SortPairs[base + t] = sortBlock[t];
+    _SortPairs[base + t + SORT_BLOCK / 2] = sortBlock[t + SORT_BLOCK / 2];
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void ShadowClear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _ShadowSize * _ShadowSize)
+        _ShadowMap[id.x] = 0xffffffffu;
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void ShadowSplat(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _DiffuseCapacity)
+        return;
+    DiffuseParticle p = _DiffuseParticles[id.x];
+    if (!IsAlive(p))
+        return;
+    float2 origin;
+    float texel;
+    ShadowFrame(origin, texel);
+    float3 light = LightSpace(WorldPosition(p));
+    int2 xy = ShadowTexel(light.xy, origin, texel);
+    uint previous;
+    InterlockedMin(_ShadowMap[xy.y * _ShadowSize + xy.x], OrderedFromFloat(light.z), previous);
+}
+
+// Texels of the min filter: the particles' radius, at most MAX_SHADOW_RADIUS. Without live particles the bounds are
+// empty and the frame is NaN: no filter then (comparisons with NaN are false, min and clamp of NaN are not defined).
+int ShadowFilterRadius()
+{
+    float2 origin;
+    float texel;
+    ShadowFrame(origin, texel);
+    float texels = ceil(_ShadowRadius / texel - 1e-3);
+    int radius = 0;
+    if (texels >= (float)MAX_SHADOW_RADIUS)
+        radius = MAX_SHADOW_RADIUS;
+    else if (texels >= 0.0)
+        radius = (int)texels;
+    return radius;
+}
+
+// Nearest light depth along x (from the map) or y (from the first pass) within the filter radius of the texel.
+uint FilterLine(uint index, bool alongY)
+{
+    int size = (int)_ShadowSize;
+    int2 xy = int2(index % _ShadowSize, index / _ShadowSize);
+    int2 axis = alongY ? int2(0, 1) : int2(1, 0);
+    int radius = ShadowFilterRadius();
+    uint nearest = 0xffffffffu;
+    for (int k = -radius; k <= radius; k++)
+    {
+        int2 q = xy + k * axis;
+        if (all(q >= 0) && all(q < size))
+            nearest = min(nearest, alongY ? _ShadowTemp[q.y * size + q.x] : _ShadowMap[q.y * size + q.x]);
+    }
+    return nearest;
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void ShadowFilterX(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _ShadowSize * _ShadowSize)
+        _ShadowTemp[id.x] = FilterLine(id.x, false);
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void ShadowFilterY(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _ShadowSize * _ShadowSize)
+        _ShadowMap[id.x] = FilterLine(id.x, true);
+}
+
+// The transmission is averaged over 5 x 5 texels across the particle's square in the filtered map: from a single
+// texel, the particles at the edge of the smoke as the light sees it were either fully lit or behind the smoke next
+// to them, which drew the edges of a cloud as a mottled rim of warm and grey sprites. The samples stay within the
+// square, which holds the particle's own depth or a nearer one, so a lone particle is lit fully.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void SmokeShade(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _DiffuseCapacity)
+        return;
+    DiffuseParticle p = _DiffuseParticles[id.x];
+    float transmission = 0.0;
+    if (IsAlive(p))
+    {
+        float2 origin;
+        float texel;
+        ShadowFrame(origin, texel);
+        float3 light = LightSpace(WorldPosition(p));
+        int2 xy = ShadowTexel(light.xy, origin, texel);
+        float step = 0.5 * (float)ShadowFilterRadius();
+        int last = (int)_ShadowSize - 1;
+        float sum = 0.0;
+        [unroll]
+        for (int sy = -2; sy <= 2; sy++)
+        {
+            [unroll]
+            for (int sx = -2; sx <= 2; sx++)
+            {
+                int2 q = clamp(xy + int2(float2(sx, sy) * step), 0, last);
+                float first = FloatFromOrdered(_ShadowMap[q.y * _ShadowSize + q.x]);
+                sum += exp(-_Extinction * max(light.z - first, 0.0));
+            }
+        }
+        transmission = sum / 25.0;
+    }
+    _SmokeLight[id.x] = transmission;
+}

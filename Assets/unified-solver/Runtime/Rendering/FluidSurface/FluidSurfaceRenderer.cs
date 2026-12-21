@@ -59,7 +59,8 @@ namespace UnifiedSolver.Rendering
             // After the solver stepped in Update: the kernels follow this frame's positions.
             ready = false;
             SolverCore core = solver.Core;
-            if (core == null || core.FluidParticleCount == 0 || core.ActiveCount == 0)
+            // Gas is no liquid: it is drawn by its smoke.
+            if (core == null || core.FluidParticleCount == core.GasParticleCount || core.ActiveCount == 0)
                 return;
             commands.Clear();
             anisotropy.Record(commands, core, settings);

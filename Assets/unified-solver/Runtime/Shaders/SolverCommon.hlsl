@@ -55,6 +55,8 @@ float3 DecodeDelta(int3 delta)
 #define PHASE_SELF_COLLIDE (1 << 20)
 #define PHASE_FLUID (1 << 21)
 #define PHASE_HIDDEN (1 << 22)
+#define PHASE_GAS (1 << 23)
+#define PHASE_NEEDS_SMOKE (1 << 24)
 
 bool PhasesCollide(int a, int b)
 {
@@ -64,6 +66,18 @@ bool PhasesCollide(int a, int b)
 bool IsFluid(int phase)
 {
     return (phase & PHASE_FLUID) != 0;
+}
+
+// Gas is a fluid with the gas flag (Flex §7.2); the flag alone does nothing.
+bool IsGas(int phase)
+{
+    return (phase & (PHASE_FLUID | PHASE_GAS)) == (PHASE_FLUID | PHASE_GAS);
+}
+
+// Gas that leaves the simulation once no diffuse particle comes near it (Flex §7.2.2), see DrainParticles.
+bool NeedsSmoke(int phase)
+{
+    return IsGas(phase) && (phase & PHASE_NEEDS_SMOKE) != 0;
 }
 
 // Whether two particles interact at all: they collide, or both are fluid. Fluid particles of one group always

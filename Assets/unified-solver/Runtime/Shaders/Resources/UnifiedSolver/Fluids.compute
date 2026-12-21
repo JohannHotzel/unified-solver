@@ -24,6 +24,13 @@
 // Eq. 16, surface tension Akinci Eq. 1-5, adhesion Akinci Eq. 6-7), ApplyFluidVelocities. These are evaluated from
 // the velocities of the substep and applied together, so no particle sees another's update half done.
 //
+// Gas (Flex §7.2) is a fluid with the gas flag. It has the same density constraint; its temperature T (heated in
+// boxes and cooling at a rate, UpdateGasTemperatures once per step) scales its gravity (Particles.compute), and among
+// the velocity forces it adds drag against the air at free surfaces (Flex Eq. 29), baroclinic turbulence (Flex Eq.
+// 30-32, vortex strength in FluidVorticityNormals, its force in FluidVelocityDeltas) and its own cohesion. After the
+// velocity update of the last substep of a step, before these forces (Flex Alg. 1, steps 24-26), AdvectDiffuse
+// carries the diffuse particles (smoke) along with the fluid (Flex Eq. 28).
+//
 // Kernels: the Spiky kernel for the density and its gradient for all gradients, Poly6 for XSPH and the artificial
 // pressure. PBF §3 takes the density from Poly6; then the corrections do not follow the gradient of the density
 // they correct, and a resting pool boiled (see FluidKernels). Volumes are m / rho = d^3 / (rho / rho_0), the lattice
@@ -36,6 +43,9 @@
 #pragma kernel FluidVelocityDeltas
 #pragma kernel ApplyFluidVelocities
 #pragma kernel DrainParticles
+#pragma kernel UpdateGasTemperatures
+#pragma kernel AdvectDiffuse
+#pragma kernel WriteDiffuseParticles
 
 #include "../../SolverCommon.hlsl"
 #include "../../ColliderShapes.hlsl"
@@ -57,6 +67,7 @@ RWStructuredBuffer<float4> _FluidNormals;        // xyz: Akinci's surface normal
 RWStructuredBuffer<float4> _FluidVorticity;      // xyz: vorticity omega_i, w: |omega_i|
 RWStructuredBuffer<float4> _FluidVelocityDeltas; // velocity change of the substep's fluid forces
 RWStructuredBuffer<float4> _FluidBoundary;       // xyz: s grad B of the shapes and ground, w: s B (BoundaryDensity)
+RWStructuredBuffer<float4> _GasStates;           // xyz: vortex strength omega_i of gas in 1/s^2, w: temperature T
 
 StructuredBuffer<GpuCollider> _Colliders;
 uint _ColliderCount;
@@ -79,6 +90,18 @@ float _Adhesion;                // beta, Akinci Eq. 6
 float _SubstepDt;
 float _RestSpacing;             // d = 2r
 float _BoundaryCoefficient;     // c, see BoundaryDensity
+float3 _Gravity;
+float3 _Wind;                   // velocity of the air, v_env of Flex Eq. 29
+float _GasBuoyancy;             // b: gas at temperature T feels -b T times gravity
+float _GasDrag;                 // k of Flex Eq. 29, 1/s
+float _GasTurbulence;           // beta of Flex Eq. 31, 1/s
+float _GasCohesion;             // gamma of the Akinci force between gas particles
+
+// Gravity on gas at temperature T as a multiple of _Gravity (see Gravity in Particles.compute).
+float GasGravityScale(float temperature)
+{
+    return -_GasBuoyancy * temperature;
+}
 
 // Poly6 kernel from the squared distance (r^2 < h^2).
 float Poly6(float distanceSq)
@@ -325,6 +348,18 @@ float Volume(uint slot)
 // Vorticity omega_i = sum_j V_j v_ij x grad_j W(x_i - x_j), v_ij = v_j - v_i (PBF Eq. 15, with the neighbours'
 // volumes so it is a rate in 1/s), and Akinci's surface normal n_i = h sum_j V_j grad W(x_i - x_j) over the
 // particles of the same fluid (Akinci §2.2): about 0 inside, growing with the curvature at the surface.
+//
+// With baroclinic turbulence, the vortex strength omega_i of a gas particle (1/s^2, kept in _GasStates) evolves by
+// Flex Eq. 31, integrated over the substep:
+//     D omega_i / dt = (omega_i . grad) v + beta (grad s_i + s_i n_i) x g,
+// where s = -b T is the gravity scale of the gas. grad s x g is the baroclinic torque between hot and cold gas in the
+// Boussinesq approximation, (1 / rho_0) grad rho x grad p with grad p = rho_0 g. At a free surface the gas borders air
+// that is not simulated, at rest and neutral (s = 0); there s jumps by s_i across the surface with normal n_i, Flex
+// Eq. 30: the SPH gradient of rho / rho_0, which points into the gas. Like the density, n_i counts solid particles,
+// shapes and the ground, so walls and cloth are no free surface. Flex writes beta (n x g); with s_i n_i the sign
+// follows the physics: hot gas rolls the edges of its plume outwards at the top, a heavy gas the other way. The
+// gradients of s and v are SPH differences sum_j V_j (a_j - a_i) grad W, which vanish wherever a field is uniform,
+// also next to walls.
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void FluidVorticityNormals(uint3 id : SV_DispatchThreadID)
 {
@@ -336,17 +371,24 @@ void FluidVorticityNormals(uint3 id : SV_DispatchThreadID)
     if (!IsFluid(phase))
         return;
 
+    bool gasI = IsGas(phase) && _GasTurbulence > 0.0;
     float3 xi = _Positions[slot].xyz;
     float3 vi = _Velocities[slot].xyz;
+    float4 gasState = gasI ? _GasStates[slot] : 0.0;
+    float scaleI = GasGravityScale(gasState.w);
     float h2 = _KernelRadius * _KernelRadius;
     float3 omega = 0.0;
     float3 normal = 0.0;
+    float3 densityGradient = 0.0;  // rho_0 grad(rho_i / rho_0) of the particles, as in FluidLambdas
+    float3 scaleGradient = 0.0;    // grad s_i
+    float3 stretching = 0.0;       // (omega_i . grad) v
     uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
     for (uint k = 0; k < neighborCount; k++)
     {
         uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
         int otherPhase = _Phases[other];
-        if (!IsFluid(otherPhase))
+        bool fluidJ = IsFluid(otherPhase);
+        if (!fluidJ && !gasI)
             continue;
         float3 d = xi - _Positions[other].xyz;
         float distanceSq = dot(d, d);
@@ -356,14 +398,32 @@ void FluidVorticityNormals(uint3 id : SV_DispatchThreadID)
         if (r <= 1e-9 * _KernelRadius)
             continue;
         float3 g = SpikyGradient(d, r);
+        if (gasI)
+            densityGradient += (fluidJ ? 1.0 : _SolidWeight) * g;
+        if (!fluidJ)
+            continue;
         float volume = Volume(other);
+        float3 vij = _Velocities[other].xyz - vi;
         // grad_j W(x_i - x_j) = -g
-        omega += volume * cross(_Velocities[other].xyz - vi, -g);
+        omega += volume * cross(vij, -g);
         if (((phase ^ otherPhase) & PHASE_GROUP_MASK) == 0)
             normal += volume * g;
+        if (gasI && IsGas(otherPhase))
+        {
+            scaleGradient += volume * (GasGravityScale(_GasStates[other].w) - scaleI) * g;
+            stretching += volume * dot(gasState.xyz, g) * vij;
+        }
     }
     _FluidVorticity[slot] = float4(omega, length(omega));
     _FluidNormals[slot] = float4(_KernelRadius * normal, 0.0);
+    if (gasI)
+    {
+        // Only xyz changes: other threads read the temperature w of this particle.
+        float3 n = (densityGradient + _FluidBoundary[slot].xyz) * _InvRestDensity;
+        float3 torque = cross(scaleGradient + scaleI * n, _Gravity);
+        gasState.xyz += _SubstepDt * (stretching + _GasTurbulence * torque);
+        _GasStates[slot] = gasState;
+    }
 }
 
 // Velocity changes of the fluid forces, from the velocities, normals and vorticities of this substep:
@@ -377,7 +437,17 @@ void FluidVorticityNormals(uint3 id : SV_DispatchThreadID)
 //  - adhesion between fluid particle i and solid particle k (Akinci Eq. 6): F_i<-k = -beta m_i Psi_k A(r) x_ik / r,
 //    and the opposite force on k. Psi_k = rho_0 V_k is the fluid mass that k stands for: k counts in the density
 //    like s fluid particles (Flex Eq. 27), so its volume is s d^3 and Psi_k = s m_i.
-// Forces are integrated over the substep: dv = dt F / m. The pairwise forces conserve momentum.
+// Gas particles have Akinci's cohesion term (Eq. 1-2) alone, with the strength _GasCohesion in place of the surface
+// tension: Flex §7.2.2 keeps a plume together with weak cohesive forces. The curvature term (Eq. 3) does not scale
+// with the mass, and at a flat surface it pushes the outermost layer outwards and the next one inwards (measured at
+// h = 4r: 10 m/s^2 per unit gamma). The cohesion of water outweighs it (60 m/s^2 inwards per unit gamma), that of a
+// gas a thousand times lighter does not (0.07 m/s^2), so it would blow the gas apart. Gas has two forces of its own:
+//  - the force of the vortex strengths of their gas neighbours (Flex Eq. 32), f_i = sum_j V_j (omega_j x x_ij) W_ij
+//    with the Poly6 kernel, an acceleration that turns the neighbourhood around omega_j;
+//  - drag against the air (Flex Eq. 29), f_i = -k (v_i - v_env)(1 - rho_i / rho_0), integrated exactly over the
+//    substep as a relaxation towards the wind. Only particles below rest density, at a free surface, feel it.
+// Forces are integrated over the substep: dv = dt F / m. The pairwise forces conserve momentum; the gas forces do not:
+// they stand for the air around the gas.
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void FluidVelocityDeltas(uint3 id : SV_DispatchThreadID)
 {
@@ -388,6 +458,9 @@ void FluidVelocityDeltas(uint3 id : SV_DispatchThreadID)
     float4 xi = _Positions[slot];
     int phase = _Phases[slot];
     bool fluidI = IsFluid(phase);
+    bool gasI = IsGas(phase);
+    float tension = gasI ? _GasCohesion : _SurfaceTension;
+    bool vortexForce = gasI && _GasTurbulence > 0.0;
     float3 dv = 0.0;
     if (xi.w > 0.0 && (fluidI || _Adhesion > 0.0))
     {
@@ -429,13 +502,16 @@ void FluidVelocityDeltas(uint3 id : SV_DispatchThreadID)
                 if (_Vorticity > 0.0)
                     eta += Volume(other) * (_FluidVorticity[other].w - omegaI.w) * SpikyGradient(d, r);
 
-                if (_SurfaceTension > 0.0 && ((phase ^ otherPhase) & PHASE_GROUP_MASK) == 0)
+                if (tension > 0.0 && ((phase ^ otherPhase) & PHASE_GROUP_MASK) == 0)
                 {
                     float correction = 2.0 / (densityI + densityJ);
                     float massJ = xj.w > 0.0 ? 1.0 / xj.w : massI;
-                    acceleration -= correction * _SurfaceTension
-                        * (massJ * Cohesion(r) * direction + (normalI - _FluidNormals[other].xyz));
+                    float3 curvature = gasI || IsGas(otherPhase) ? 0.0 : normalI - _FluidNormals[other].xyz;
+                    acceleration -= correction * tension * (massJ * Cohesion(r) * direction + curvature);
                 }
+
+                if (vortexForce && IsGas(otherPhase))
+                    acceleration += Volume(other) * Poly6(distanceSq) * cross(_GasStates[other].xyz, d);
             }
             else if (_Adhesion > 0.0)
             {
@@ -453,6 +529,8 @@ void FluidVelocityDeltas(uint3 id : SV_DispatchThreadID)
                 acceleration += _Vorticity * cross(eta / etaLength, omegaI.xyz);
         }
         dv += _SubstepDt * acceleration;
+        if (gasI && _GasDrag > 0.0)
+            dv += (_Wind - vi) * (1.0 - exp(-_GasDrag * _SubstepDt * saturate(1.0 - densityI)));
     }
     _FluidVelocityDeltas[slot] = float4(dv, 0.0);
 }
@@ -473,6 +551,9 @@ void ApplyFluidVelocities(uint3 id : SV_DispatchThreadID)
 // (entry 0 counts them), which the CPU reads back to tell the particles' owners (SolverCore.ParticlesDrained).
 // Until the owner frees it, a drained particle is parked: kinematic, hidden, no longer fluid, at rest in a cell of
 // its own far below the scene, where it meets nothing (the neighbour search skips pairs of kinematic particles).
+// The same pass, once per simulated frame, takes out the gas that needs smoke and had no diffuse particle within h
+// since the last pass (Flex §7.2.2: "fluid particles may be removed once they have no smoke particles within their
+// kernel radius"); AdvectDiffuse marks the gas it finds in _GasSmoke.
 struct Drain
 {
     float4 center;       // xyz centre, w unused
@@ -483,6 +564,7 @@ struct Drain
 StructuredBuffer<Drain> _Drains;
 uint _DrainCount;
 RWStructuredBuffer<uint> _DrainedList;   // [0] count, then slots
+RWStructuredBuffer<uint> _GasSmoke;      // 1 if a diffuse particle came within h of the gas particle since the pass
 uint _DrainedListCapacity;
 float _ParkSpacing;
 
@@ -512,6 +594,11 @@ void DrainParticles(uint3 id : SV_DispatchThreadID)
         float3 local = InverseRotate(drain.rotation, x.xyz - drain.center.xyz);
         inside = inside || all(abs(local) <= drain.halfExtents.xyz);
     }
+    if (NeedsSmoke(phase))
+    {
+        inside = inside || _GasSmoke[slot] == 0u;
+        _GasSmoke[slot] = 0u;
+    }
     if (!inside)
         return;
 
@@ -528,4 +615,278 @@ void DrainParticles(uint3 id : SV_DispatchThreadID)
     _Predicted[slot] = parked;
     _Velocities[slot] = 0.0;
     _Phases[slot] = (phase & ~PHASE_FLUID) | PHASE_HIDDEN;
+}
+
+// Heaters and cooling of gas, once per step before the prediction: T <- max(T e^(-c dt), T_heater) inside a heater
+// box, T e^(-c dt) elsewhere.
+struct GasHeater
+{
+    float4 center;       // xyz centre, w temperature
+    float4 halfExtents;  // xyz half size, w unused
+    float4 rotation;     // unit quaternion of the box
+};
+
+StructuredBuffer<GasHeater> _GasHeaters;
+uint _GasHeaterCount;
+float _GasCoolingFactor;   // e^(-c dt) for the step
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void UpdateGasTemperatures(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    if (!IsGas(_Phases[slot]))
+        return;
+
+    float4 state = _GasStates[slot];
+    float temperature = state.w * _GasCoolingFactor;
+    float3 x = _Positions[slot].xyz;
+    for (uint k = 0; k < _GasHeaterCount; k++)
+    {
+        GasHeater heater = _GasHeaters[k];
+        float3 local = InverseRotate(heater.rotation, x - heater.center.xyz);
+        if (all(abs(local) <= heater.halfExtents.xyz))
+            temperature = max(temperature, heater.center.w);
+    }
+    state.w = temperature;
+    _GasStates[slot] = state;
+}
+
+// Diffuse particles (Flex §7.2.1): points that the fluid carries along, drawn as smoke. Mirrors
+// UnifiedSolver.DiffuseParticle; dead once age >= lifetime.
+struct DiffuseParticle
+{
+    float3 position;
+    float age;
+    float3 velocity;
+    float lifetime;
+};
+
+#define DIFFUSE_MAX_SOLIDS 16
+
+RWStructuredBuffer<DiffuseParticle> _DiffuseParticles;
+uint _DiffuseCapacity;
+float _DiffuseDt;              // length of the step
+float _DiffuseWindDecay;       // e^(-k dt): an isolated diffuse particle relaxes towards the wind (Flex Eq. 29, rho = 0)
+float _DiffuseSolidDistance;   // 2r: diffuse particles keep the distance of a fluid particle from solid particles
+float _DiffuseShapeDistance;   // r: and from shapes and the ground
+uint _DiffuseUseGrid;          // 0 while the solver has no particles: the grid is stale
+StructuredBuffer<uint> _CellStarts;
+StructuredBuffer<uint> _SortedSlots;
+uint _TableSize;
+float _InvCellSize;
+StructuredBuffer<DiffuseParticle> _DiffuseWrites;  // new diffuse particles, see WriteDiffuseParticles
+StructuredBuffer<float4> _StepStart;               // positions at the start of the step (Particles.compute)
+uint _DiffuseWriteCount;
+uint _DiffuseWriteStart;
+
+// Offset of cell c of the 3 x 3 x 3 block around a cell, c in [0, 27).
+int3 CellOffset(uint c)
+{
+    return int3(c % 3u, (c / 3u) % 3u, c / 9u) - 1;
+}
+
+// Moves x out of the shapes and the ground to the distance of a fluid particle's centre from them.
+float3 KeepOutOfShapes(float3 x)
+{
+    if (_GroundEnabled != 0)
+    {
+        float distance = dot(_GroundPlane.xyz, x) + _GroundPlane.w;
+        if (distance < _DiffuseShapeDistance)
+            x += (_DiffuseShapeDistance - distance) * _GroundPlane.xyz;
+    }
+    for (uint k = 0; k < _ColliderCount; k++)
+    {
+        GpuCollider c = _Colliders[k];
+        float3 position;
+        float4 rotation;
+        ColliderPose(c, _ColliderT1, position, rotation);
+        float3 local = InverseRotateVector(rotation, x - position);
+        float reach = c.size.w + _DiffuseShapeDistance;
+        if (c.size.w >= 0.0 && dot(local, local) > reach * reach)
+            continue;
+        float3 localNormal;
+        float phi = ShapeDistance(c, local, localNormal);
+        if (phi < _DiffuseShapeDistance)
+            x += (_DiffuseShapeDistance - phi) * RotateVector(rotation, localNormal);
+    }
+    return x;
+}
+
+// Once per step, after the velocity update of the last substep (Flex Alg. 1, steps 24-25). The velocity of a diffuse
+// particle is that of the fluid around it, Flex Eq. 28: v(x_s) = sum_j v_j W(x_s - x_j) / sum_j W(x_s - x_j) over
+// the fluid particles within h, with the Poly6 kernel. Away from any fluid it keeps its velocity and relaxes towards
+// the wind like gas at a free surface (Flex: "advect them by the procedural background velocity field"). Then it moves
+// by v dt and is kept where a fluid particle could be: 2r from solid particles (cloth, bodies) and r from shapes and the
+// ground.
+//
+// The fluid particles are found through the step's grid (Neighbors.compute), hashed at the positions predicted for
+// the end of the step: the 27 cells around the diffuse particle cover the kernel plus the collision margin by which
+// the constraints moved the particles from there. Two of those cells can share a bucket, so every bucket is visited
+// once, and the distance is measured at the particles' current positions. Gas particles that need smoke are marked
+// in _GasSmoke (see DrainParticles). Solid particles within reach of where the diffuse particle may move are kept for
+// the end of the step: the union of their spheres of radius 2r is left along the direction of the summed overlaps, by
+// the farthest exit of the spheres, so a point between the particles of a cloth is pushed off the cloth, not along
+// it. A cloth is only about 3r thick there, less than a cloth and the smoke falling into it can close up in a step:
+// then the overlaps point along the cloth or out of its far side, or the cloth passed the particle altogether. So the
+// spheres that count are those the particle's way through the step relative to them came into, and the side comes
+// from the start of the step: where the particle was then, relative to where the solids were. If the end of the step
+// points more than 60° away from that, the particle leaves the way it came; smoke that slides along a cloth keeps
+// leaving along the overlaps. This holds while the cloth stays in the 27 cells, up to about 4r per step.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void AdvectDiffuse(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _DiffuseCapacity)
+        return;
+
+    DiffuseParticle p = _DiffuseParticles[id.x];
+    if (!(p.age < p.lifetime))
+        return;
+
+    float h2 = _KernelRadius * _KernelRadius;
+    float solidSq = _DiffuseSolidDistance * _DiffuseSolidDistance;
+    // Moves of up to one more solid distance per step are covered (the cells reach 4.5r, minus the margin).
+    float reach = _DiffuseSolidDistance + clamp(1.5 * length(p.velocity) * _DiffuseDt, 0.5 * _DiffuseSolidDistance,
+        _DiffuseSolidDistance);
+    float reachSq = reach * reach;
+    float weightSum = 0.0;
+    float3 velocitySum = 0.0;
+    uint solids[DIFFUSE_MAX_SOLIDS];
+    uint solidCount = 0;
+    if (_DiffuseUseGrid != 0)
+    {
+        int3 cell = CellCoord(p.position, _InvCellSize);
+        // Bit c is set if cell c is the first of the 27 with its bucket (unrolled, so the hashes stay in registers).
+        uint firstMask = 0;
+        uint buckets[27];
+        [unroll]
+        for (uint i = 0; i < 27; i++)
+        {
+            buckets[i] = HashCell(cell + CellOffset(i), _TableSize - 1);
+            bool repeated = false;
+            [unroll]
+            for (uint b = 0; b < i; b++)
+                repeated = repeated || buckets[b] == buckets[i];
+            firstMask |= repeated ? 0u : 1u << i;
+        }
+
+        for (uint c = 0; c < 27; c++)
+        {
+            if ((firstMask & (1u << c)) == 0)
+                continue;
+            uint bucket = HashCell(cell + CellOffset(c), _TableSize - 1);
+            uint end = _CellStarts[bucket + 1];
+            for (uint k = _CellStarts[bucket]; k < end; k++)
+            {
+                uint slot = _SortedSlots[k];
+                float3 d = p.position - _Positions[slot].xyz;
+                float distanceSq = dot(d, d);
+                int phase = _Phases[slot];
+                if (IsFluid(phase))
+                {
+                    if (distanceSq < h2)
+                    {
+                        float w = Poly6(distanceSq);
+                        weightSum += w;
+                        velocitySum += w * _Velocities[slot].xyz;
+                        // Every writer writes 1; read first to spare the writes.
+                        if (NeedsSmoke(phase) && _GasSmoke[slot] == 0u)
+                            _GasSmoke[slot] = 1u;
+                    }
+                }
+                else if (solidCount < DIFFUSE_MAX_SOLIDS)
+                {
+                    // Kept if the solid's way through the step comes within reach.
+                    float3 from = _StepStart[slot].xyz;
+                    float3 path = _Positions[slot].xyz - from;
+                    float t = saturate(dot(p.position - from, path) / max(dot(path, path), 1e-20));
+                    float3 gap = p.position - (from + t * path);
+                    if (dot(gap, gap) < reachSq)
+                        solids[solidCount++] = slot;
+                }
+            }
+        }
+    }
+
+    float3 start = p.position;
+    p.velocity = weightSum > 0.0 ? velocitySum / weightSum : _Wind + (p.velocity - _Wind) * _DiffuseWindDecay;
+    p.position += p.velocity * _DiffuseDt;
+
+    // Out of the solid particles. A sphere counts if the particle's way through the step relative to it, a straight
+    // line, came into it, even if the particle ends outside it: a cloth that passed the particle between its
+    // particles leaves it just outside the spheres on either side of its way, and leaving only some of them tilts the
+    // way out into the others. The particle goes back through a sphere only if it started on the side it leaves to:
+    // between two layers of a folded cloth closer than 4r there is no way out, and it stays between them instead of
+    // being pushed through one. A second round only pushes the particle out of spheres the first one moved it into,
+    // never through one.
+    for (uint round = 0; round < 2 && solidCount > 0; round++)
+    {
+        float3 direction = 0.0;  // away from those spheres at the end of the step, weighted by how deep it came
+        float3 cameFrom = 0.0;   // the same at the start of the step
+        uint entered = 0;        // bit s: sphere s counts
+        for (uint s = 0; s < solidCount; s++)
+        {
+            uint slot = solids[s];
+            float3 now = p.position - _Positions[slot].xyz;
+            float3 before = start - _StepStart[slot].xyz;
+            float3 path = now - before;
+            float t = saturate(-dot(before, path) / max(dot(path, path), 1e-20));
+            float3 closest = before + t * path;
+            float closestSq = dot(closest, closest);
+            if (closestSq >= solidSq || (round > 0 && dot(now, now) >= solidSq))
+                continue;
+            entered |= 1u << s;
+            float depth = _DiffuseSolidDistance - sqrt(closestSq);
+            float nowSq = dot(now, now);
+            float beforeSq = dot(before, before);
+            if (nowSq > 1e-12 * solidSq)
+                direction += now * (depth * rsqrt(nowSq));
+            if (beforeSq > 1e-12 * solidSq)
+                cameFrom += before * (depth * rsqrt(beforeSq));
+        }
+        float directionSq = dot(direction, direction);
+        float cameFromSq = dot(cameFrom, cameFrom);
+        bool hasDirection = directionSq > 1e-12 * solidSq;
+        bool hasCameFrom = cameFromSq > 1e-12 * solidSq;
+        float3 n = 0.0;
+        if (hasCameFrom && (!hasDirection || dot(cameFrom, direction) < 0.5 * sqrt(cameFromSq * directionSq)))
+            n = cameFrom * rsqrt(cameFromSq);
+        else if (hasDirection)
+            n = direction * rsqrt(directionSq);
+        else
+            break;
+        // Along n to where the last of those spheres ends: the far root of |d + t n| = 2r, where the line meets it.
+        float exitDistance = 0.0;
+        for (uint e = 0; e < solidCount; e++)
+        {
+            if ((entered & (1u << e)) == 0)
+                continue;
+            uint slot = solids[e];
+            float3 d = p.position - _Positions[slot].xyz;
+            float b = dot(n, d);
+            if (b < 0.0 && (round > 0 || dot(n, start - _StepStart[slot].xyz) <= 0.0))
+                continue;
+            float discriminant = b * b - (dot(d, d) - solidSq);
+            if (discriminant > 0.0)
+                exitDistance = max(exitDistance, sqrt(discriminant) - b);
+        }
+        p.position += exitDistance * n;
+    }
+
+    p.position = KeepOutOfShapes(p.position);
+    p.age += _DiffuseDt;
+    _DiffuseParticles[id.x] = p;
+}
+
+// Writes new diffuse particles into the ring from _DiffuseWriteStart on, wrapping around. Uploading them straight
+// into the ring with SetBufferData lost the advection of the steps in between on Metal (the partial upload replaced
+// the GPU's writes), so they go through a staging buffer and this kernel, like WriteParticles.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void WriteDiffuseParticles(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _DiffuseWriteCount)
+        return;
+    _DiffuseParticles[(_DiffuseWriteStart + id.x) % _DiffuseCapacity] = _DiffuseWrites[id.x];
 }

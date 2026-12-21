@@ -65,6 +65,12 @@ not block the next one. Details are in the phase sections, and the bounds of fai
   throws single particles at 8–9 m/s up to 5 m high, over the 4 m walls. It is the same with both neighbour searches
   (5 runs each, one each with a particle outside). Open whether the jet is physical (a Worthington jet) or an
   artefact of the solver.
+- **Smoke and cloth, B6 (phase 8)** fails: the plume pushes the hanging cloth away by 0.7–0.8 cm, against the 2 cm
+  required.
+  - The jet's momentum flux at the nozzle is about 0.03 N, a quarter of the cloth's weight (0.12 N).
+  - The drag (k = 50/s) takes most of it within about 0.3 m, which is where the cloth hangs.
+  - Possible fixes: a wider, faster or closer jet in the test scene, which would be a redesign of the test, or less
+    drag.
 
 **Solver**
 - **Particles slip under walls that end at the ground** (follow-up after phase 7).
@@ -116,17 +122,47 @@ not block the next one. Details are in the phase sections, and the bounds of fai
   - tears run at one edge per time step.
 - **Drains are boxes**, read back once per frame with a fixed budget.
 
-**Rendering (phase 7)**
+**Gases and smoke (phase 8)**
+- **Spray and foam are missing.** The same marker particles would carry them (Flex §7.2.3, also the foam of Laan
+  §3.4), but Flex takes them from Ihmsen et al. 2012, which is not in the papers folder.
+- **Smoke can flip through cloth folds closer than 4r.** No place there is 2r from both layers, so a marker squeezed
+  between them may be pushed through one. In scene B, 3–5 of about 29 000 markers near the cloth crossed it.
+- **Gas tunnels through cloth at high relative speed.** In the second run of scene B, 10 of 506 gas particles
+  crossed the cloth at the first impact (3–4 m/s). The contact normal comes from the current positions, the same
+  cause as the walls in the solver points above.
+- **Limits of the smoke's projection:**
+  - cloth that moves farther than about 4r per step relative to the smoke;
+  - at most 16 solid particles per marker (`DIFFUSE_MAX_SOLIDS`).
+- **Removing gas without smoke needs enough smoke.** Gas that no smoke particle comes within h of during a frame is
+  drained, so a low smoke rate thins out the plume.
+- **The vortex strengths grow large:** |ω| up to about 10⁴ /s² in scene B. Eq. 31 has no decay term.
+- **Akinci's curvature term pushes a flat surface's outer layer outwards** (+10 m/s² per γ at h = 4r, see the phase 8
+  notes). Gas uses the cohesion term only. Check the sign convention and the scaling, because liquids use the term
+  too.
+
+**Rendering (phases 7 and 8)**
 - **The refraction fallback** at objects in the fluid.
 - **Only the front surface is shaded:** fluid behind it shows only through refraction, a limit of screen-space
   methods.
 - **Blocky pixels at thin sheets and spray**, from the half-resolution buffers (seen in the follow-up after phase 7).
+- **Smoke is shadowed only by itself.** Scene geometry does not shadow it, and it casts no shadows.
+- **The smoke of several renderers is not sorted across renderers.** Each renderer draws its own back to front.
+- **With an MSAA camera** the smoke fades against the opaque depth texture only, so the fluid surface does not hide
+  smoke behind it. Untested.
+- **Smoke sprites reach beyond invisible boundaries** by up to their radius, for example the open front of the room
+  in scene 08.
+- **Faint horizontal bands on cloth turned by 45°** (scene 09), likely from the triangulation of its grid.
 
 **Infrastructure and performance**
 - **Ring buffer warning** when hundreds of `Step()` calls run in one frame, in long EditMode tests and editor scripts
   (phase 4).
 - **No physical reordering by cell** (phase 2). Revisit with a frame capture once scenes are large.
 - **Convex hulls are deferred** (phase 3).
+- **Other partial `SetBufferData` uploads into buffers the GPU writes** (phase 8): the reset of the drain list and
+  `DistanceConstraintSet`. On Metal such an upload lost the GPU's writes to the diffuse ring. Check whether these
+  can lose writes too.
+- **Smoke advection costs as much as the gas** (phase 8): 65 536 markers take 5.6 ms per 1/60 s, the 16 384 gas
+  particles 5.3 ms. Not profiled.
 
 ## Phases
 
@@ -1147,18 +1183,286 @@ The first open point above, done after the phase 7 review (2026-12-21) as a work
 - **Pairs that separate fast** can be missing from the list in the first substeps of a step with several substeps.
   Their motion takes them apart anyway.
 
-### Phase 8: Gases and diffuse particles
+### Phase 8: Gases and diffuse particles ⚠️ (cloth push acceptance bound B6 fails)
 
-- Smoke in closed domains and as open plumes:
-  - drag force (Flex Eq. 29)
-  - passive smoke particles advected through the velocity field (Flex Eq. 28)
-  - baroclinic turbulence (Flex Eq. 30–32)
-- The same marker particles for spray and foam
-- Rendering as depth-sorted point sprites, light scattering through a shadow map (Flex §7.2.4)
+Flex §7.2 simulates a gas as a PBF fluid with a few extra forces. Smoke is a set of passive marker particles that the
+gas carries along (diffuse particles).
 
-**Acceptance:**
-- Rising smoke plume (Flex Fig. 14)
-- Smoke interacting with cloth (Flex Fig. 16)
+- [x] **Gas** is a fluid particle with the phase flag `Gas` (`FluidSettings.gas`; `FluidSettings.Smoke` is air at
+  1.2 kg/m³, hot). Every gas particle carries a temperature T in [0, 1] and a vortex strength ω. The solver settings
+  hold:
+  - **Buoyancy** (`gasBuoyancy` b): gravity scaled by −b·T. Cold gas floats where it is, hot gas rises at b·g, and
+    b < 0 makes a heavy gas that sinks. Flex §7.2.1 reduces the gravity of gas particles by a parameter α instead
+    (see notes).
+  - **Cooling** (`gasCooling` c): T ← T·e^(−c·Δt) in every step.
+  - **Heaters** (component `SolverGasHeater`): boxes that heat the gas inside them, T ← max(T, T_heater).
+  - **Drag** (Flex Eq. 29, `gasDrag` k, default Flex's 50/s): v ← v_wind + (v − v_wind)·e^(−k·Δt·max(0, 1 − ρ/ρ0)).
+    Only gas below its rest density, at a free surface, feels the air.
+  - **Baroclinic turbulence** (Flex Eq. 30–32, `gasTurbulence` β):
+    - the vortex strength follows Dω/dt = (ω·∇)v + β·(∇s + s·n) × g with s = −b·T;
+    - it drives the gas around it with f = Σ_j V_j W(x_ij) (ω_j × x_ij);
+    - light gas rolls up with its inner side rising, as in nature.
+  - **Cohesion** (`gasCohesion`): Akinci's cohesion force without the curvature term (see notes).
+- [x] **Diffuse particles** (Flex Eq. 28):
+  - a ring of `maxDiffuseParticles` entries {position, age, velocity, lifetime}, in which new particles replace the
+    oldest;
+  - once per step they take the Poly6-weighted velocity of the fluid within h = 4r and move by it;
+  - away from any fluid they relax towards the wind at the drag rate;
+  - they stay out of collider shapes and the ground (distance r) and out of solid particles (2r), also out of moving
+    cloth (see notes).
+- [x] **Emitters**:
+  - `SolverGasEmitter` (`GasEmitter`): an open plume from a disc (Flex §7.2.2). The interior of the disc leaves faster
+    than 1–2 boundary layers around it. Smoke leaves from the interior, and the gas is removed after its lifetime.
+  - `SolverGasHeater` (`SmokeSource`) also releases smoke at random points of its box. Together with a `SolverFluid`
+    filled with gas this makes a closed domain (Flex §7.2.1).
+  - `FluidSettings.removeWithoutSmoke` (flag `NeedsSmoke`) drains gas that no smoke particle came within h of during
+    a frame (Flex §7.2.2), so an open plume has gas only where its smoke is.
+- [x] **Smoke rendering** (Flex §7.2.4), component `SmokeRenderer` (**Unified Solver → Smoke Renderer**). The pass
+  runs after the transparents of every game and scene view camera, no renderer feature is needed. The steps are
+  recorded per camera on the GPU, without read back (`Smoke.compute`, `SmokeSprites.shader`):
+  - a back-to-front key for every ring entry and a bitonic sort of the ring (blocks of 512 in shared memory, global
+    steps above that);
+  - a shadow map from the main light, fitted to the light-space bounds of the live particles. The particles are
+    drawn into it as opaque squares (nearest light depth per texel, then a min filter of the sprite radius);
+  - the light reaching each particle, T = exp(−extinction · depth of smoke in front of it), averaged over the
+    sprite's footprint in the map (5 × 5 percentage-closer filtering);
+  - camera-facing sprites that grow (`growth`) and fade over their life:
+    - falloff (1 − ρ²)²;
+    - colour albedo · (ambient + T · light), premultiplied alpha;
+    - a soft fade against the scene depth, which is also the depth test;
+  - the sprites are accumulated in an RGBA16F buffer at half resolution by default (`resolutionScale`) and
+    composited once.
+- [x] Sample scenes. R starts the simulation again, P switches between the smoke and the gas particles:
+  - `08_SmokeRoom` (Flex Fig. 14/15) is the closed room of acceptance A. 16 384 gas particles fill it, and a hot
+    plate releases 16 384 smoke particles per second, each living 4 s.
+  - `09_SmokeAndCloth` (Flex Fig. 16) is the scene of acceptance B. A jet of hot gas leaves a pipe towards a cloth
+    that swings down and knocks over a tower of 4 cubes.
+- [ ] **The same marker particles for spray and foam** (Flex §7.2.3) are not done. Flex takes them from Ihmsen et al.
+  2012, which is not in the papers folder (see the [open points](#open-points)).
+
+**Acceptance** (bounds fixed before the first run). Tests in `GasSceneTests`, r = 1 cm, 2 steps of 1/120 s per frame,
+6 iterations (Flex Table 1).
+
+- [x] **Rising smoke plume in a closed box** (`ClosedBox_SmokePlumeRisesAndSpreads`, Flex Fig. 14/15).
+  - Box: W = H = 0.64 m, D = 0.32 m, with frictionless walls, ceiling and ground. It holds 16 384 cold gas particles
+    (air, 1.2 kg/m³).
+  - Heater: 0.1 × 0.06 × 0.1 m at the floor centre. It heats to T = 1 and releases 16 384 smoke particles per second,
+    each living 10 s.
+  - Settings: b = 0.5, c = 0.5/s, k = 50/s, β = 0, no cohesion.
+  - Run: 4 s, checks every 0.5 s. Measured in three runs:
+
+  | Bound | Measured | Required |
+  |---|---|---|
+  | A1 NaN | 0 | 0 |
+  | A2 gas particles outside the box | 0, all 16 384 stay | 0 |
+  | A3 smoke outside the box | 0 | 0 |
+  | A4 smoke with a gas particle within h, worst check | 100.00 % | ≥ 99 % |
+  | A5 99th percentile of the smoke heights at 2 s | 0.98 H | ≥ 0.8 H |
+  | A6 column at 2 s: 90th percentile of the distance from the axis, smoke below H/4 | 0.065–0.066 W | ≤ 0.2 W |
+  | A7 spread under the ceiling at 4 s: p95 − p5 of x, smoke above 3H/4 | 0.86–0.88 W | ≥ 0.6 W |
+  | A8 gas speed, 99.9th percentile / fastest | 1.23–1.29 / 1.47–1.55 m/s | ≤ 2.51 / 3.76 m/s (√(2bgH) and 1.5×) |
+  | A9 max density / mean compression | 1.017–1.018 / 0.0039 | ≤ 1.15 / 0.0155 (as PBF Fig. 4) |
+  | A10 mean smoke position from the axis, x and z | ≤ 0.021 W | ≤ 0.1 W |
+
+  - The column rises within 1.5 s and then spreads under the ceiling: the spread above 3H/4 is 0.04 W at 1 s,
+    0.37 W at 1.5 s, 0.63 W at 2 s and 0.79 W at 2.5 s.
+  - The first run failed A5: the 99th percentile was 0.085 m at 2 s. Emitting smoke wiped out the motion of the
+    smoke already released, because partial `SetBufferData` uploads into the GPU-written ring lose the GPU's writes
+    on Metal. Fixed with a staging buffer and a scatter kernel, with the regression test
+    `Diffuse_KeepTheirMotionWhileOthersAreEmitted`. The bounds are unchanged.
+- [ ] ⚠️ **Smoke and cloth** (`SmokeAndCloth_InteractBothWays`, Flex Fig. 16). Redesigned after the second run, see
+  below. **B6 fails.**
+  - Jet: hot gas (b = 1) from a disc of radius 8 cm at (0.4, 0.55, 0) along −x. The interior leaves at 1.5 m/s and
+    the boundary (2 layers) at 1 m/s. The gas lives 2.5 s and is removed without smoke. 30 000 smoke particles per
+    second, each living 2.5 s.
+  - Settings: k = 50/s, β = 3/s, cohesion 20, cooling 0.5/s.
+  - Cloth: 0.5 × 0.5 m, 25 × 25 cells, 0.05 kg/m², with air drag. It is pinned at one corner and starts horizontal
+    at 1 m.
+  - Tower: 4 cubes of 0.1 m and 20 kg/m³ in the cloth's path.
+  - Run: 5 s, with checks every 0.25 s and crossings tracked after every step. The scene runs with and without the
+    jet. Measured in two runs:
+
+  | Bound | Measured | Required | |
+  |---|---|---|---|
+  | B1 NaN | 0 | 0 | ✅ |
+  | B2 fastest particle | 2.69–2.79 m/s | ≤ 8 m/s | ✅ |
+  | B3 gas with smoke within h, from 0.5 s | 99.52–99.60 % | ≥ 95 % | ✅ |
+  | B4 smoke with gas within h, from 0.5 s | 99.91–99.92 % | ≥ 90 % | ✅ |
+  | B5 crossings of the cloth among the particles that came within 3r of it | gas 0 of 1808–1812, smoke 3–5 of 29 089–29 367 | gas ≤ 0.1 %, smoke ≤ 1 % | ✅ |
+  | B6 the plume pushes the cloth: its mean x over the last 2 s, against the run without the jet | 0.73–0.83 cm (0.0941–0.0950 against 0.1023 m) | ≥ 2 cm | ❌ |
+  | B7 the swinging cloth knocks the tower (without the jet) | a cube moved 0.435 m and tilted 149.5° | ≥ 0.1 m or ≥ 45° | ✅ |
+
+  - **Why B6 fails** (open point):
+    - The jet leaves the nozzle with a momentum flux of about 0.03 N: 13 interior particles per layer at 1.5 m/s,
+      37 boundary particles at 1 m/s, 9.6 mg each, a layer every 2 cm. That is a quarter of the cloth's weight
+      (0.12 N).
+    - The drag (k = 50/s) takes most of the momentum within about 0.3 m of the nozzle, which is where the cloth
+      hangs, and the hot gas turns upwards.
+    - The plume does push the cloth away, by 0.7–0.8 cm.
+- [x] **Unit tests** (`GasTests`, 14 tests, bounds fixed before their first run):
+
+  | Test | Checks | Measured |
+  |---|---|---|
+  | `Buoyancy_ScalesGravityWithTemperature` | hot gas rises at b·g, cold gas floats, a liquid falls at g; closed form within 1e-3 | passes |
+  | `Cooling_IsExponential` | T = e^(−1) after 0.5 s at c = 2/s, within 1e-5; a liquid stays at T = 0, and a written particle starts cold | passes |
+  | `Heater_HeatsOnlyTheGasInsideItsBox` | a rotated box at T = 0.8 heats only the gas inside it; cooling once it is gone, within 1e-5 | passes |
+  | `Drag_RelaxesGasBelowRestDensityTowardsTheWind` | one step of a 6³ block at 1 m/s against Eq. 29 with the CPU's densities, within 2e-3 m/s; corners below 0.9 m/s | error 1.6e-6 m/s, slowest corner 0.780 m/s, interior unchanged (9e-7) |
+  | `Diffuse_TakeTheWeightedVelocityOfTheFluid` | Eq. 28 against the CPU for 300 particles in and around a gas block | velocity error 0.002 of the tolerance, position error 3e-8 m |
+  | `Diffuse_RelaxTowardsTheWindAwayFromFluid` | closed form within 1e-4; a particle at the end of its life stops | passes |
+  | `Diffuse_KeepTheirMotionWhileOthersAreEmitted` | regression of the Metal upload bug above | passes |
+  | `Diffuse_RingReplacesTheOldest` | the ring keeps the newest, exact | passes |
+  | `Diffuse_StayOutOfSolidsShapesAndTheGround` | blown onto a particle sheet, a sphere and the ground for 1 s | exactly at the bounds: never below the sheet, 2r from its particles, r from the sphere and the ground |
+  | `Diffuse_DoNotCrossAFastSheet` | a sheet sweeping at 1–4 r per step (3–12 m/s) through 600 particles | 0 behind it at every speed, closest 2.000 r, 600 of 600 carried along |
+  | `Diffuse_StayBetweenTwoClosingSheets` | two sheets closing to 2.5r, closer than 4r, so no place is 2r from both | 0 outside, 600 of 600 between them |
+  | `SmokelessGas_IsRemoved` | gas without smoke within h is drained in the first frame without it, and only then | exact counts |
+  | `Baroclinity_MatchesEquation31` | half-hot block against the CPU, within 1e-3 of the largest \|ω\|; signs as in nature | error 3.6e-7 of 0.906 1/s² |
+  | `VortexForce_MatchesEquation32` | a ball of ω = 200 ẑ /s² in a block against the CPU, within 1e-3 of the largest velocity | error 1.8e-6 of 0.0765 m/s |
+
+- [x] **Smoke rendering** (`SmokeRenderingTests`, bounds fixed before any rendering code):
+  - **Sort** (`Sort_LiveParticlesInFrontOfTheCameraBackToFront`):
+    - Setup: 2500 particles are written straight into a ring of 3000, at random in a 4 m box around the view axis.
+      Every fifth of them is dead, and the 500 entries never written are dead too.
+    - The first 1731 of the 4096 sorted entries are exactly the live particles in front of the camera, each once.
+    - Their eye depth never rises: the largest rise is −2.5e-7 m (bound 1e-5 m).
+    - All other entries hold the hidden key.
+  - **Light bounds** (`LightBounds_CoverTheLiveParticles`): largest error 1.4e-7 m (bound 1e-5 m).
+  - **Transmission** (`Transmission_FallsExponentiallyThroughTheSmoke`):
+    - In a column of 8 particles 2 cm apart along the light, T = 1.0000, 0.8187, 0.6703, 0.5488, 0.4493, 0.3679,
+      0.3012, 0.2466 = e^(−0.2k), with the largest error 2.3e-7 (bound 1e-4).
+    - A lone particle beside the column gets T = 1 exactly (bound 1e-6).
+  - **Sprite** (`Sprite_GrowsAndFadesWithAge`), one particle 2 m in front of the camera, drawn at full resolution:
+
+    | Age fraction | Centre alpha | Colour (rgb / alpha) | Covered radius | Pixels outside changed |
+    |---|---|---|---|---|
+    | 0 | 0.4988 (0.5) | 0.5433, 0.2724, 0.1063 (0.5434, 0.2724, 0.1063) | 22.0 px (projected 22.17) | 0 of 63 692 |
+    | 0.5 | 0.2498 (0.25) | 0.5435, 0.2725, 0.1063 | 44.0 px (projected 44.34) | 0 of 58 788 |
+    | Bound | ± 0.01 | ± 0.01 | ± 1.5 px | 0 |
+
+  - **Soft fade** (`Sprite_FadesIntoTheScene`): with an opaque plane 0.25 softness behind the particle, the centre
+    alpha is 0.1247 (0.125 ± 0.01). With the plane in front, 0 pixels change.
+- [x] **Play mode screenshots** of scenes 08 and 09, close-ups and series. No errors or warnings in the console.
+  - **Scene 08:**
+    - The column rises from the plate and spreads under the ceiling like a mushroom (Fig. 15).
+    - P shows the gas particles filling the room.
+  - **Scene 09:**
+    - At 0.6 s the cloth swings down while the jet leaves the pipe and rises.
+    - At 1.8 s the cloth knocks the tower over.
+    - Afterwards the cloth hangs, and the plume rises beside it.
+    - The amount of gas stays bounded by its lifetime.
+  - **Found and fixed:**
+    - **A warm, mottled rim at the edges of the clouds.** The light came from a single texel of the shadow map, so
+      neighbouring particles at an edge got very different light. Fixed by averaging over the sprite's footprint.
+    - **A yellow-olive tint of thin smoke under a white light.** URP's HDR camera target is B10G11R11, whose blue
+      channel has a 5-bit mantissa. Many faint layers lose their blue first. Fixed by accumulating the smoke in
+      RGBA16F and compositing it once. The edges are now neutral, slightly bluish from the sky's ambient.
+    - **The light-space bounds missed one entry on Metal.** One thread wrote all six entries in an unrolled loop and
+      left entry 1 unwritten, so the shadow map's bounds held a NaN. Now one thread writes each entry. The light
+      bounds test passed with the NaN at first (see the redesigns below).
+  - **Remaining** (open points):
+    - The sprites reach beyond invisible boundaries, such as the room's open front, by up to their radius.
+    - Faint horizontal bands show on the cloth turned by 45°, likely from the triangulation of its grid (cloth
+      drawing, phase 4).
+- [x] **Performance**, reported only. Other agents ran Unity projects on the machine during the measurements.
+  - **Solver alone**, the closed box over 60 frames of 1/60 s: 5.3 ms per frame for 16 384 gas particles at 6
+    iterations. With 65 536 live smoke particles it is 10.9 ms, so the smoke costs as much as the gas.
+  - **Scene 08 in play mode:**
+    - The latest run showed 16–18 ms per frame (57 fps) at 2 steps per frame.
+    - An earlier run under more load took 50–60 ms with the smoke rendering off. At full resolution the smoke added
+      about 15–20 ms, at half resolution 0–3 ms.
+    - Half resolution looks the same, so it is the default.
+  - **Scene 09:** 48–150 fps.
+- [x] **Full EditMode suite:** 155 passed, 1 skipped, 3 failed:
+  - the phase 5 ring pile (0.18 m/s at rest, bound 0.05);
+  - the phase 6 ball drop: a particle left the box (see open points);
+  - B6 of the smoke and cloth test.
+
+  The phase 6 buoyancy test passed in this run.
+
+**Notes:**
+- **Buoyancy from the temperature.** Flex reduces the gravity of gas particles by α. Here gravity is scaled by −b·T.
+  Cold gas is weightless, because only density differences matter (Boussinesq). Hot gas rises at b·g and slows down
+  as it cools.
+- **Smoke stays out of solids.** This is not in Flex, but the closed box (A3) and the cloth need it.
+  - Diffuse particles are pushed out of collider shapes and the ground to r.
+  - They are pushed out of solid particles to 2r. The push goes along the summed overlap, as far as the exit of the
+    farthest sphere.
+- **Smoke against moving cloth.** A marker must not be pushed through a sheet that moves farther in a step than the
+  distance the marker keeps from it.
+  - The rule:
+    - A solid particle counts by the segment it swept during the step.
+    - The marker's side comes from the start of the step, and the projection uses the marker's way relative to the
+      solid.
+    - In a first round, every sphere that the relative way entered counts. Only there may a marker go back through
+      a sphere, and only if it started on the side it leaves to.
+    - A second round handles only the spheres the marker is still inside.
+  - Tried before:
+    - the start side alone, which did not help;
+    - a 60° rule, which held a sheet up to 3 m/s but not 4 (r = 1 cm, 120 Hz);
+    - spheres swept along their path, which held up to 6 m/s, but 1362–1669 markers still crossed in the scene,
+      squeezed through a layer in folds;
+    - counting only spheres the marker is inside or has passed, where markers still crossed;
+    - going back through a sphere, which gave 0 real crossings in the scene.
+  - The fast-sheet unit test then found that rule's condition for passing a sphere wrong at 3 r per step, and it was
+    dropped: in round 0 every sphere the relative way came into now counts.
+- **Gas cohesion without the curvature term.**
+  - Akinci's curvature term does not scale with the mass. At h = 4r it pushes the outer layer of a flat surface out
+    with +10 m/s² per unit of γ and the next layer in with −11.
+  - Water's cohesion (−60 per γ) outweighs it. Gas is 1000 times lighter, and its cohesion does not (−0.07 per γ).
+  - With γ = 20 the term blew the gas apart: the fastest particle reached 10.7 m/s in the first run of scene B.
+  - Flex: "We use weak cohesive forces to maintain particle density."
+- **Removing gas** (Flex: "once they have no smoke particles within their kernel radius, or after a pre-defined
+  lifetime"). Both are implemented:
+  - the lifetime in `GasEmitter`;
+  - the smoke test as `FluidSettings.removeWithoutSmoke`, checked by the drain pass once per simulated frame.
+    Drained gas is handed back with `ProcessDrainedParticles`.
+- **Isolated smoke** relaxes towards the wind at the drag rate. Flex lets it move ballistically or advects it in a
+  background field.
+- **Grid and capacity.** The grid cells are sized for the fluid kernel while diffuse particles live, even without
+  fluid. `MaxDiffuseParticleCapacity` is 2²¹, one dispatch of at most 65 535 groups.
+- **Uploads into the ring.** New diffuse particles go through a staging buffer and the `WriteDiffuseParticles` kernel
+  (the Metal bug above).
+- **Gas lifetime.** `GasEmitter` remembers each slot's time of death, so a slot that a drain freed and the emitter
+  reused is not removed by the death time of its old particle.
+- **Smoke rendering:**
+  - The scene depth is the camera's depth attachment, which includes the fluid surface's depth, when it can be read
+    (no MSAA). With MSAA it is the camera depth texture of the opaque objects.
+  - All smoke renderers share the accumulation buffer, at the finest `resolutionScale` among them. At most 8
+    renderers per camera, each sorted on its own.
+  - The light is URP's main light; without one, light falls from above. The ambient is the mean of the sky and
+    ground colours of the ambient probe.
+  - Shadow map: `shadowResolution`² texels (default 128), ordered uint depths written with atomic min. The min
+    filter covers the sprite radius at birth, up to 8 texels.
+
+**Redesigned after a first run** (listed for transparency; the reasons are in the test comments):
+- **Drag unit test.** With k = 20/s the corners kept 0.905 m/s, so the test did not show the drag as strongly as it
+  demands (< 0.9). The closed form matched within 1.7e-6. It now uses Flex's k = 50/s.
+- **Vortex force unit test.** With ω = 2/s² the velocities (7.6e-4 m/s) were below the 1e-3 m/s the test demands.
+  Their error came from rounding the positions (one ulp of 0.35 m per Δt, 1.8e-6 m/s). It now uses ω = 200/s².
+- **Light bounds test.** NUnit orders NaN below every number, so a NaN error passed the upper bound. NaN now counts
+  as an infinite error, also in the transmission and sprite tests. That made the test fail and found the Metal bug
+  above.
+- **Smoke and cloth scene.** The bounds B1–B7 are unchanged.
+  - **First run:** the gas blew apart (fastest 10.7 m/s, from the curvature term, see notes). Also gas 18 of 223 and
+    smoke 345 of 4893 crossed the cloth, and the tower did not move.
+  - **Second run,** after the cohesion fix: B1, B2 (3.21 m/s) and B4 (97.6 %) passed. These failed:
+    - B3: 86.9 %;
+    - B5: gas 10 of 506 and smoke 1942 of 7994;
+    - B6: +0.38 cm;
+    - B7: 0.005 m, 0°.
+  - **Findings:**
+    - The drag stopped the jet from (−0.5, 0.3, 0) within about 0.3 m. It never reached the cloth, so B6 measured
+      nothing.
+    - The cloth sweeps low only for x in [−0.2, 0.2], with the most momentum at x = 0.05. The tower at x = 0.4 was
+      never hit, so B7 measured nothing.
+    - The gas without smoke (B3) was mostly young gas from the disc's boundary, which Flex removes (§7.2.2).
+    - The smoke crossings were real, fixed in the advection (see notes). The gas crossings come from contacts
+      tunnelling at the first impact (open point).
+  - **Changes:**
+    - the jet now comes from (0.4, 0.55, 0) along −x, aimed at the middle of the hanging cloth above the tower;
+    - the tower moved to x = 0.05;
+    - the gas is removed without smoke;
+    - B6 is measured in the jet's direction;
+    - drained gas is handed back before every coverage check, so it is not counted as gas.
 
 ### Phase 9: Polish and extensions
 
@@ -1206,9 +1510,11 @@ Assets/unified-solver/
     Particles/    particle state, phase, slot allocator
     Constraints/  constraint types and their GPU storage
     Actors/       cloth, rope and body instances, topology, body shapes, procedural meshes, components
-    Fluids/       fluid instances and shapes, emitters, drains, kernel constants, components
+    Fluids/       fluid instances and shapes, emitters, drains, kernel constants, gas emitters and heaters,
+                  diffuse particles, components
     Rendering/    particle renderer, cloth and rope mesh drawer, instanced body drawer
       FluidSurface/ fluid surface: anisotropic kernels, screen-space pipeline, URP pass, component
+      Smoke/        smoke: sort, shadow map, sprites, URP pass, component
     Shaders/      HLSL includes; Resources/UnifiedSolver/ holds the shaders loaded at runtime
     Diagnostics/  debug HUD
   Editor/       editor tooling (UnifiedSolver.EditorTools)

@@ -1,8 +1,9 @@
 // Per-particle kernels of a substep (Small Steps Alg. 1): predict, apply averaged constraint deltas, collide with
 // the ground plane and derive velocities, and the prediction of the whole step for the neighbour search. All kernels
-// except WriteParticles run over the active slot list.
+// except WriteParticles and SetGasTemperatures run over the active slot list.
 
 #pragma kernel WriteParticles
+#pragma kernel SetGasTemperatures
 #pragma kernel PredictStep
 #pragma kernel Predict
 #pragma kernel ApplyDeltas
@@ -22,6 +23,8 @@ RWStructuredBuffer<int> _Deltas;            // DELTA_STRIDE ints per particle
 RWStructuredBuffer<float4> _Displacements;  // corrections of the distance constraint colour sweep
 StructuredBuffer<float4> _ExternalDeltaV;   // velocity change from external forces (aerodynamics)
 uint _UseExternalDeltaV;
+RWStructuredBuffer<float4> _GasStates;      // xyz vortex strength, w temperature (see Fluids.compute)
+float _GasBuoyancy;                         // b: a gas particle at temperature T feels -b T times gravity
 
 StructuredBuffer<uint> _ActiveSlots;
 uint _ActiveCount;
@@ -29,6 +32,7 @@ uint _ActiveCount;
 StructuredBuffer<uint> _WriteSlots;
 StructuredBuffer<ParticleState> _WriteStates;
 uint _WriteCount;
+float _WriteTemperature;
 
 float _SubstepDt;
 float3 _Gravity;
@@ -49,6 +53,12 @@ StructuredBuffer<int> _ParticleBodies;
 StructuredBuffer<float4> _BodyStates;
 StructuredBuffer<uint> _BodyContacts;
 #include "../../BodyContacts.hlsl"
+
+// Gravity on a particle: hot gas rises, cold gas floats (Flex §7.2.1 reduces the gravity of gas particles).
+float3 Gravity(uint slot, int phase)
+{
+    return IsGas(phase) ? _Gravity * (-_GasBuoyancy * _GasStates[slot].w) : _Gravity;
+}
 
 void ClearDeltas(uint slot)
 {
@@ -72,7 +82,21 @@ void WriteParticles(uint3 id : SV_DispatchThreadID)
     _PrevPositions[slot] = x;
     _Velocities[slot] = float4(state.velocity, 0.0);
     _Phases[slot] = state.phase;
+    _GasStates[slot] = 0.0;
     ClearDeltas(slot);
+}
+
+// Temperature of written gas particles, after WriteParticles (which leaves them cold).
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void SetGasTemperatures(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _WriteCount)
+        return;
+
+    uint slot = _WriteSlots[id.x];
+    float4 state = _GasStates[slot];
+    state.w = _WriteTemperature;
+    _GasStates[slot] = state;
 }
 
 // Where the particles would be at the end of the step without constraints, for the neighbour search (Flex Alg. 1
@@ -90,7 +114,7 @@ void PredictStep(uint3 id : SV_DispatchThreadID)
     float4 x = _Positions[slot];
     float3 v = _Velocities[slot].xyz;
     if (x.w > 0.0)
-        x.xyz += v * _StepVelocityFactor + _Gravity * _StepGravityFactor;
+        x.xyz += v * _StepVelocityFactor + Gravity(slot, _Phases[slot]) * _StepGravityFactor;
     else
         x.xyz += v * _StepDt;
     _Predicted[slot] = x;
@@ -114,7 +138,7 @@ void Predict(uint3 id : SV_DispatchThreadID)
         _StepStart[slot] = x;
     if (x.w > 0.0)
     {
-        v = v * _VelocityDecay + _Gravity * _SubstepDt;
+        v = v * _VelocityDecay + Gravity(slot, _Phases[slot]) * _SubstepDt;
         if (_UseExternalDeltaV != 0)
             v += _ExternalDeltaV[slot].xyz;
     }
