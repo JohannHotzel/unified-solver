@@ -1,0 +1,179 @@
+// Screen-space curvature flow of the fluid depth (van der Laan et al. 2009, §3.2) and the surface normals for shading
+// (§3.5).
+//
+// CurvatureFlow is one explicit Euler step of dz/dt = H (Eq. 1): every texel moves along its view ray in proportion to
+// the mean curvature H of the depth surface, which flattens the bumps between particles like surface tension. The
+// paper derives H from screen-space derivatives of z and drops the terms of the view direction (its Eq. 3-8), which
+// is exact only at the screen centre. Here H is the mean curvature of the view-space surface P(x, y) itself, from
+// its first and second fundamental forms:
+//   H = (E N - 2 F M + G L) / (2 (E G - F^2)),  E = Px.Px, F = Px.Py, G = Py.Py,  L = Pxx.n, M = Pxy.n, N = Pyy.n
+// with central differences over the 3x3 texels. A plane seen at any angle has H = 0 exactly, also in the
+// finite-difference form (its points stay in the plane), so flat water stays flat however long it is smoothed. With
+// n towards the camera, a bump towards the camera has H < 0 and moves away: z += dt (-H) in eye depth.
+//
+// Boundaries: the screen edges, texels without fluid, texels of another renderer and depth jumps larger than the
+// renderer's threshold. The paper sets the derivative to zero there (§3.2): the missing neighbour takes the centre's
+// depth. That bends a tilted surface towards the camera at every boundary, so a tilted plane does not stay flat. Here a
+// missing neighbour continues the surface linearly from the opposite one instead (second derivative zero across the
+// boundary), and a missing diagonal comes from the tangent plane; only where both neighbours along an axis are
+// missing does the paper's zero derivative apply. Either way nothing from across the boundary enters, coverage never
+// changes, and surfaces behind one another do not blend.
+//
+// Time step: in view space, dz/dt = -H is diffusion with coefficient 1/2 for a surface facing the camera, stable for
+// dt <= texel^2 / 2. Each renderer asks for dt = (its smoothing length)^2 / iterations; a texel takes at most 0.8 of
+// its stability limit, so near the camera, where texels are small, smoothing is weaker (the view-dependent level of
+// detail of §1).
+//
+// Normals takes the finite difference towards the closer neighbour where the depth jumps (§3.5), so silhouettes do
+// not get the slope of the background.
+
+#pragma kernel CurvatureFlow
+#pragma kernel Normals
+
+#include "../../FluidSurface.hlsl"
+
+Texture2D<float> _DepthIn;        // eye depth, 0 where there is no fluid
+Texture2D<float> _IndexIn;        // renderer index / 255
+RWTexture2D<float> _DepthOut;
+RWTexture2D<float4> _NormalsOut;  // xyz view-space normal towards the camera, w 1 where there is fluid
+
+float4 _FluidRendererParams[FLUID_MAX_RENDERERS]; // x: dt per iteration (m^2), y: discontinuity threshold (m)
+
+uint RendererIndex(int2 p)
+{
+    return (uint)round(_IndexIn[p] * 255.0);
+}
+
+float2 TexelUV(int2 p)
+{
+    return (float2(p) + 0.5) * _FluidBufferSize.zw;
+}
+
+bool InBuffer(int2 p)
+{
+    return all(p >= 0) && all(p < (int2)_FluidBufferSize.xy);
+}
+
+// Depth of a neighbour that belongs to the same surface as the centre; zc where it does not (zero derivative).
+float NeighborDepth(int2 p, float zc, uint index, float threshold, out bool valid)
+{
+    int2 q = clamp(p, 0, (int2)_FluidBufferSize.xy - 1);
+    float z = _DepthIn[q];
+    valid = InBuffer(p) && z > 0.0 && RendererIndex(q) == index && abs(z - zc) <= threshold;
+    return valid ? z : zc;
+}
+
+// View-space point of the neighbour p + offset; where it does not belong to the surface, the point at the centre's
+// depth on its ray (zero derivative), and false.
+bool NeighborPoint(int2 p, int2 offset, float zc, uint index, float threshold, out float3 position)
+{
+    int2 q = p + offset;
+    bool valid;
+    float z = NeighborDepth(q, zc, index, threshold, valid);
+    position = FluidViewPosition(TexelUV(q), z);
+    return valid;
+}
+
+// Unit normal oriented towards the camera at view-space point s.
+float3 TowardsCamera(float3 n, float3 s)
+{
+    float3 toCamera = FluidIsOrthographic() ? float3(0.0, 0.0, 1.0) : -s;
+    return dot(n, toCamera) < 0.0 ? -n : n;
+}
+
+[numthreads(8, 8, 1)]
+void CurvatureFlow(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = int2(id.xy);
+    if (!InBuffer(p))
+        return;
+    float zc = _DepthIn[p];
+    if (zc <= 0.0)
+    {
+        _DepthOut[p] = zc;
+        return;
+    }
+
+    uint index = RendererIndex(p);
+    float4 params = _FluidRendererParams[index];
+    float threshold = params.y;
+
+    float3 c = FluidViewPosition(TexelUV(p), zc);
+    float3 r, l, u, d;
+    bool validR = NeighborPoint(p, int2(1, 0), zc, index, threshold, r);
+    bool validL = NeighborPoint(p, int2(-1, 0), zc, index, threshold, l);
+    bool validU = NeighborPoint(p, int2(0, 1), zc, index, threshold, u);
+    bool validD = NeighborPoint(p, int2(0, -1), zc, index, threshold, d);
+    // A missing neighbour continues the surface from the opposite one (see the header).
+    if (!validR && validL)
+        r = 2.0 * c - l;
+    if (!validL && validR)
+        l = 2.0 * c - r;
+    if (!validU && validD)
+        u = 2.0 * c - d;
+    if (!validD && validU)
+        d = 2.0 * c - u;
+    float3 px = 0.5 * (r - l);
+    float3 py = 0.5 * (u - d);
+    float3 pxx = r - 2.0 * c + l;
+    float3 pyy = u - 2.0 * c + d;
+
+    // A missing diagonal lies on the tangent plane.
+    float3 ru, rd, lu, ld;
+    if (!NeighborPoint(p, int2(1, 1), zc, index, threshold, ru))
+        ru = c + px + py;
+    if (!NeighborPoint(p, int2(1, -1), zc, index, threshold, rd))
+        rd = c + px - py;
+    if (!NeighborPoint(p, int2(-1, 1), zc, index, threshold, lu))
+        lu = c - px + py;
+    if (!NeighborPoint(p, int2(-1, -1), zc, index, threshold, ld))
+        ld = c - px - py;
+    float3 pxy = 0.25 * (ru - rd - lu + ld);
+    float3 n = TowardsCamera(normalize(cross(px, py)), c);
+
+    float e = dot(px, px);
+    float f = dot(px, py);
+    float g = dot(py, py);
+    float meanCurvature = (e * dot(pyy, n) - 2.0 * f * dot(pxy, n) + g * dot(pxx, n)) / (2.0 * (e * g - f * f));
+
+    float texel = FluidTexelSize(zc);
+    float dt = min(params.x, 0.4 * texel * texel);
+    float z = zc - dt * meanCurvature;
+    _DepthOut[p] = isfinite(z) && z > 0.0 ? z : zc;
+}
+
+// Finite difference from c to its neighbour in direction offset, or from the opposite neighbour, whichever belongs to
+// the surface and has the smaller depth step (§3.5). Without either, the step of a surface facing the camera.
+float3 SurfaceStep(int2 p, int2 offset, float zc, float3 c, uint index, float threshold)
+{
+    int2 a = p + offset;
+    int2 b = p - offset;
+    bool validA, validB;
+    float za = NeighborDepth(a, zc, index, threshold, validA);
+    float zb = NeighborDepth(b, zc, index, threshold, validB);
+    float3 forward = FluidViewPosition(TexelUV(a), za) - c;
+    float3 backward = c - FluidViewPosition(TexelUV(b), zb);
+    bool useBackward = validB && (!validA || abs(zc - zb) < abs(za - zc));
+    return useBackward ? backward : forward;
+}
+
+[numthreads(8, 8, 1)]
+void Normals(uint3 id : SV_DispatchThreadID)
+{
+    int2 p = int2(id.xy);
+    if (!InBuffer(p))
+        return;
+    float zc = _DepthIn[p];
+    if (zc <= 0.0)
+    {
+        _NormalsOut[p] = 0.0;
+        return;
+    }
+
+    uint index = RendererIndex(p);
+    float threshold = _FluidRendererParams[index].y;
+    float3 c = FluidViewPosition(TexelUV(p), zc);
+    float3 dx = SurfaceStep(p, int2(1, 0), zc, c, index, threshold);
+    float3 dy = SurfaceStep(p, int2(0, 1), zc, c, index, threshold);
+    _NormalsOut[p] = float4(TowardsCamera(normalize(cross(dx, dy)), c), 1.0);
+}

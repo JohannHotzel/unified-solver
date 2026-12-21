@@ -18,7 +18,8 @@ namespace UnifiedSolver.Samples
     ///   let go at once. The pull is checked once per frame, so it can run up to one frame's steps longer.
     /// The tank and the balloon live in two solvers with the configurations of the tests: the tank at 240 steps per
     /// second with 10 iterations (Position Based Fluids), the balloon at 3 substeps of 12 iterations per 1/60 s
-    /// (Flex Table 1). T tears the balloon, R rebuilds everything.
+    /// (Flex Table 1). T tears the balloon, R rebuilds everything. The water is drawn as a surface; P (a
+    /// <see cref="FluidViewToggle"/> in the scene) shows the particles instead.
     /// </summary>
     public sealed class FluidsSample : MonoBehaviour
     {
@@ -174,7 +175,8 @@ namespace UnifiedSolver.Samples
 
         void OnGUI()
         {
-            GUI.Label(new Rect(10f, Screen.height - 30f, 600f, 24f), "T: tear the balloon    R: rebuild");
+            GUI.Label(new Rect(10f, Screen.height - 30f, 600f, 24f),
+                "T: tear the balloon    R: rebuild    P: particles / surface");
         }
     }
 }

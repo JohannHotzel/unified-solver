@@ -262,6 +262,10 @@ namespace UnifiedSolver
         internal GraphicsBuffer PhaseBuffer => phases;
         internal GraphicsBuffer ActiveSlotBuffer => activeSlots;
 
+        /// <summary>Neighbour lists of the last step (see NeighborGrid), read by the fluid surface renderer.</summary>
+        internal GraphicsBuffer NeighborBuffer => grid.Neighbors;
+        internal GraphicsBuffer NeighborCountBuffer => grid.NeighborCounts;
+
         /// <summary>
         /// Unit normal per particle of a triangle mesh, updated after the steps of each frame and after uploads.
         /// </summary>

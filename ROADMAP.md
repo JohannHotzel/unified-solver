@@ -20,6 +20,8 @@ All papers are in [`Assets/unified-solver/Papers/`](Assets/unified-solver/Papers
 | **Flex** | `6_flex.pdf` | Macklin et al. 2014, *Unified Particle Physics for Real-Time Applications* |
 | **Rotation** | `7_stablePolarDecomp.pdf` | Müller et al. 2016, *A Robust Method to Extract the Rotational Part of Deformations* |
 | **Akinci** | `8_Versatile Surface Tension.pdf` | Akinci, Akinci & Teschner 2013, *Versatile Surface Tension and Adhesion for SPH Fluids* |
+| **YuTurk** | `9_Reconstructing Surfaces of Particle-Based Fluids.pdf` | Yu & Turk 2010, *Reconstructing Surfaces of Particle-Based Fluids Using Anisotropic Kernels* |
+| **Laan** | `10_Screen Space Fluid Rendering with Curvature Flow.pdf` | van der Laan, Green & Sainz 2009, *Screen Space Fluid Rendering with Curvature Flow* |
 
 ## Design principles
 
@@ -776,11 +778,227 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
   - tears run at one edge per time step
 - **Drains are boxes**, read back once per frame with a fixed budget per frame.
 
-### Phase 7: Fluid rendering
+### Phase 7: Fluid rendering ✅
 
-- Screen-space fluid as a URP render feature: ellipsoid splatting with anisotropy (Yu & Turk 2013),
-  smoothing (van der Laan et al. 2009), thickness and refraction
-- ⚠️ The papers only reference these methods (PBF §7); details need additional literature
+PBF §7 renders its fluid with the anisotropic kernels of YuTurk, splatted as ellipsoids and smoothed in screen space
+as in Laan. Both papers are in the papers folder.
+
+- [x] Anisotropic kernel per fluid particle (YuTurk §4, Eq. 6–16), computed each frame from the solver's
+  positions and neighbour lists (`FluidAnisotropy.compute`):
+  - weighted mean and covariance of the fluid neighbours within R = 4r
+  - eigen-decomposition by Jacobi rotations, ratio of the radii capped at k_r = 4
+  - Laplacian smoothing of the centres (Eq. 6), off by default (see notes)
+  - spheres of radius r for particles with at most 6 fluid neighbours (N_ε, k_n)
+- [x] Ellipsoid splatting (PBF §7, Laan §3.1): screen bounds from the dual quadric, ray–ellipsoid intersection per
+  pixel, nearest eye depth and renderer index per pixel. Unlike §3.1, without the scene's depth (see notes).
+- [x] Curvature flow on the depth (Laan §3.2), with the mean curvature of the view-space surface and linear
+  continuation at boundaries (see notes). Silhouettes, the screen edge and the edges between renderers are
+  boundaries.
+- [x] Thickness (Laan §3.3), each particle's volume spread over a Gaussian (see notes), with absorption and colour
+  per particle group
+- [x] Composite (Laan §3.5):
+  - Fresnel (Schlick) reflection of the environment (`_GlossyEnvironmentCubeMap`)
+  - refraction through the absorbing fluid (Beer–Lambert per colour channel, Eq. 14–15)
+  - Blinn-Phong highlight of the main light
+  - depth written, so transparent objects sort against the fluid
+  - debug views: normals, thickness, grey diffuse
+- [x] URP integration with the render graph: component `FluidSurfaceRenderer` (**Unified Solver → Fluid Surface
+  Renderer**). The pass is added to every game and scene view camera, no renderer feature is needed. A camera draws
+  the renderers whose layer is in its culling mask.
+- [x] Sample scene `Samples/Scenes/07_FluidRendering.unity` (PBF Fig. 1, "Bunny taking a bath"; redesigned, see
+  below): two dam breaks in a bathtub of 1.6 m × 0.9 m around the Stanford bunny (static distance field,
+  0.59 m tall), clear water from one end and dyed water (its own group and appearance) from the other. 12 096
+  particles, r = 1.25 cm, 240 steps per second × 4 iterations. P switches between surface and particles
+  (`FluidViewToggle`), R lets the water go again.
+- [x] Scene `06_Fluids` switched to the surface (P shows the particles).
+- [x] Debug HUD shows the frame time.
+- Noise and foam (Laan §3.4) follow with the diffuse particles in phase 8.
+
+**Acceptance** (bounds fixed before the first run). Tests in `FluidRenderingTests`; r is the particle radius.
+- [x] **Anisotropy against a CPU reference** (`Anisotropy_MatchesCpuReference`).
+  - Scene: a jittered fluid block (jitter ±0.3r), a sheet and isolated particles, λ = 0.5. One step without gravity
+    builds the neighbour lists (largest displacement 0.058 r).
+  - Reference: a double-precision CPU version of YuTurk Eq. 6–15 over all fluid particles within R.
+  - 697 particles compared. 16 were skipped because a neighbour lies within 1e-4 R of the radius, and the neighbour
+    count decides between ellipsoid and sphere.
+
+    | Quantity | Measured | Bound |
+    |---|---|---|
+    | Worst centre error | 2.3·10⁻⁶ r | 10⁻⁴ r |
+    | Worst M Mᵀ error (relative Frobenius) | 9.0·10⁻⁷ | 10⁻³ |
+
+- [x] **Kernels on the rest lattice** (`Anisotropy_LatticeShapes`): a block of 12³ particles, a single-layer sheet
+  and an isolated particle.
+
+  | Particles | Quantity | Measured | Bound |
+  |---|---|---|---|
+  | Interior | radii equal | 0.000 % | 1 % |
+  | | radius against the interior radius (2.3970 r) | 0.000 % | 1 % |
+  | | centre shift | 6·10⁻⁷ r | 10⁻³ r |
+  | Face centre | short axis against the face normal | 0.000° | 5° |
+  | | largest / smallest radius | 2.438 | ≥ 2 |
+  | | inward shift at the paper's λ = 0.9 | 0.733 r | 9λR/28 = 1.157 r |
+  | | outer end against the physical surface (centre + r), default settings | 2.4·10⁻⁶ r | 10⁻³ r |
+  | Sheet | short axis against the normal | 0.000° | 5° |
+  | | largest / smallest radius against k_r | 0.000 % | 1 % |
+  | Isolated | radius against the isolated radius | 0.0000 % | 0.1 % |
+
+- [x] **Splatting** (`Splat_MatchesAnalyticEllipsoids`, redesigned, see below).
+  - Scene: 40 random ellipsoids, rendered by the depth pass without smoothing, with a perspective and with an
+    orthographic camera. A scene depth plane cuts through some of them, and the depth pass ignores it.
+  - Reference: the nearest ray–ellipsoid intersection at each texel centre, in double precision.
+
+    | Camera | Texels covered | Coverage mismatches | Relative depth error, 99.9 % | Max | Fluid behind the plane |
+    |---|---|---|---|---|---|
+    | Perspective | 12 180 | 0 | 3.3·10⁻⁵ | 1.5·10⁻⁴ | 4045 texels |
+    | Orthographic | 10 974 | 1 (0.0013 %) | 3.4·10⁻⁵ | 1.4·10⁻⁴ | 5090 texels |
+    | Bound | | 0.05 % | 10⁻⁴ | 10⁻³ | precondition > 0 |
+
+- [x] **Thickness** (`Thickness_MatchesSlabDepth`): a slab of particles on the rest lattice, 8 layers deep (16r =
+  0.8 m), seen head-on. Mean thickness over 1296 central texels 0.7939 m, −0.76 % (bound ±10 %). The first
+  implementation, exact sphere chords, measured +2.15 % but looked dotted in play mode (see notes).
+- [x] **Curvature flow**:
+  - **Planes** (`CurvatureFlow_KeepsPlanes`): a plane tilted 60° against the view fills the buffer (depths
+    1.63–18.4 m). After 100 iterations at the largest stable step, the worst relative change of any texel,
+    including those at the screen edge, is 0 (bound 10⁻⁴).
+  - **Sphere** (`CurvatureFlow_MeasuresSphereCurvature`): one iteration on the depth of a sphere, taken as
+    H = Δz / Δt. Over 4864 texels of the inner 70 % of its disc the mean H is 3.3333 1/m against 1/R = 3.3333
+    (bound 2 %), and 100 % of the texels are within 10 % (bound 95 %).
+  - **Bumps and silhouettes** (`CurvatureFlow_SmoothsBumpsWithoutMixing`): a layer of spheres (radius 1.25r on
+    the 2r lattice) seen at 45°, in front of a plane of another renderer that touches it in depth, 40 iterations.
+    - Mean |H| every 5 iterations: 29.43, 8.29, 2.38, 0.85, 0.49, 0.40, 0.37, 0.35, 0.34 1/m. It decreases every
+      time and ends at 0.0117 of its start (bound ¼).
+    - The layer's mean depth moves by 0.040 r (bound 0.1r).
+    - The plane keeps its depth exactly (bound 10⁻⁴ relative).
+- [x] **Resting pool** (`RestingPool_RendersAtThePhysicalSurface`, redesigned, see below).
+  - Scene: 2304 particles of water at rest in a box of 1.2 m × 0.8 m, 0.3 m deep, r = 2.5 cm, settled for 10 s
+    (99 % of the particles below 0.022 m/s, fastest 0.034 m/s). Physical surface 0.2909 m, the mean centre of 314
+    top particles + r. Default settings, seen at 45°.
+
+    | Quantity | Default | Plain spheres (baseline) | Bound |
+    |---|---|---|---|
+    | Median height against the physical surface | −0.088 r | −0.080 r | ±0.5 r |
+    | Normals against vertical (RMS) | 1.38° | 2.12° | 5° |
+    | NaN | 0 | | 0 |
+
+  - Seen from above, the gap between the rendered fluid and the walls is 0, 0.063, 0.063 and 0 r (bound 0.5r + one
+    texel = 0.75 r).
+- [x] **Column** (`Column_RendersContinuousAtItsWidth`): a column of 2×2 particles, 40 layers tall, seen from the
+  side. All 392 rows between its ends are covered. Mean width 4.033 r, 1.008 of the physical width 4r (bound
+  0.75–1.25).
+- [x] **Composite** (`Composite_LeavesSceneUntouched`): 42 447 texels without fluid and 2713 texels with fluid
+  behind an occluder keep the background bit for bit (0 changed, bound 0); 6705 covered texels are finite.
+- [x] **Play mode screenshots** of scenes 06 and 07, close-ups from temporary cameras, the debug views and
+  consecutive captures. No errors or warnings in the console. Found and fixed:
+  - **A dotted ball of water.** Sphere chords of radius r on the 2r lattice leave rays between the columns
+    without thickness. Fixed by the Gaussian thickness.
+  - **Bright halos and steps where boxes stand in the water.** The half-resolution splat dropped the fluid behind
+    them, and the composite treated those texels as the fluid's silhouette: partly transparent water showed the
+    unabsorbed background. Fixed by splatting without the scene and by the coverage rule (see notes).
+  - Vertical streaks in the first capture of scene 06 came from the lattice the water starts on (captured 0.04 s
+    after the start) and are gone once it moves.
+  - Not seen: holes, seams of the upsampling, flicker. Captures about one second apart differ in 0.4–0.7 % of the
+    pixels, all where the fluid moves.
+  - Remaining, at close range: where the displaced background sample hits an object in front of the fluid, the
+    refraction falls back to the undisplaced sample, which cuts the refracted image of the object's submerged part
+    along a line. Edges of the scene itself are aliased (no MSAA).
+- [x] **Performance**, reported only. Metal has no GPU timer, so the frame time is taken from the HUD, with other
+  agents running Unity projects on the machine.
+  - Scene 07, 12 096 particles: 3.6–4.3 ms per frame (230–270 fps), at about one solver step per frame.
+  - The same scene with 18 144 particles (water 0.44 m high): 6.8–17.6 ms (57–119 fps) in different runs.
+  - With 27 540 particles (r = 1 cm): 29–43 ms. At 240 steps per second a step must stay well below 4 ms, or the
+    frame needs more steps than it has time for, and steps are dropped.
+  - The solver alone, measured over 60 frames of the dam break: 13k particles 8.0 ms and 25k particles 15.4 ms per
+    1/60 s (4 iterations). The rendering is the smaller part.
+- [x] Full EditMode suite: 133 passed, 1 skipped, 3 failed.
+  - The phase 5 ring pile, unchanged.
+  - The phase 6 buoyancy test, which fails intermittently (see phase 6).
+  - The phase 6 ball drop (`BallDrop_StaysIncompressible`) failed once: a particle left the box. Its density and
+    energy were within the bounds, and run alone it passed twice. Phase 7 does not change the solver (it only
+    makes the neighbour lists available to the renderer), so this points to the occasional fast particle of the
+    open point below.
+
+**Notes:**
+- **Smoothing off, interior radius calibrated.**
+  - YuTurk shrink the kernel by k_s and smooth the centres with λ = 0.9. On a flat surface that pulls the
+    ellipsoids inwards: a Python check showed a face sinking about 0.9 r, with gaps at the walls.
+  - Here λ defaults to 0 and k_s follows from the rest lattice, so that the flat face of a lattice renders at its
+    physical surface (centre + r): interior radius (1 + λ · shift) σ0 / max(σ_n, σ_t / k_r), with the lattice
+    statistics σ0 = 2.314 r² per axis, face shift 0.814 r, and σ_n = 0.965 r², σ_t = 2.354 r² at a face
+    (`FluidSurfaceMath`). That is 2.397 r at λ = 0.
+  - λ stays available. Above about 0.25, interior spheres of the second layer poke through the surface, so the
+    curvature flow does the smoothing.
+- **Mean curvature of the view-space surface.** Laan's H (Eq. 3–8) drops the terms of the view direction and is
+  exact only at the screen centre. Here H comes from the first and second fundamental forms of the view-space
+  positions: a plane at any angle has H = 0 exactly, also in the finite differences.
+- **Boundaries continue the surface.** Laan sets the derivative to zero at boundaries, which bends a tilted surface
+  towards the camera there. A missing neighbour continues the surface linearly from the opposite one, a missing
+  diagonal comes from the tangent plane, and only where both neighbours along an axis are missing does the zero
+  derivative apply. Planes stay exactly flat at the screen edge and at silhouettes.
+- **Time step per texel.** Each renderer asks for dt = (smoothing length)² / iterations. A texel takes at most 0.8 of
+  its stability limit texel²/2, so near the camera smoothing is weaker, the view-dependent level of detail of
+  Laan §1.
+- **Thickness from Gaussian blobs.**
+  - Laan §3.3 regards particles as spheres of fixed size and sums a kernel of their projected size. The first
+    version summed exact chords of spheres of radius r. On the 2r lattice, rays between the columns got no
+    thickness, and a ball of water looked dotted.
+  - Now each particle is a 3D Gaussian (σ = r, `thicknessSpread`) holding its lattice volume (2r)³. Along a ray it
+    adds its line integral, a 2D Gaussian of the ray's distance from the centre, cut off at 3σ. That is multiplied
+    by the part of the blob between the near plane and the scene (normal distribution function, erf after
+    Winitzki 2008).
+  - On the lattice the sum varies by ±3 % (σ = 0.75 r: −24 %/+28 %).
+- **The splat ignores the scene.** The fluid buffers have half the resolution by default. Fluid cut off at the
+  scene there left partly covered texels along every object in the fluid. The composite now hides the smoothed
+  surface behind the scene at full resolution (depth test and an explicit test).
+- **Coverage counts every texel with fluid.** The composite blends the 2×2 texels around a pixel by their bilinear
+  weights. Depth and normal come from the texels of the front surface. The coverage, which softens silhouettes,
+  is the weight of all texels with fluid, of any surface. Where the front surface ends in front of another one,
+  the pixel stays covered instead of showing the background.
+- **Refraction** displaces the background by `refraction` × thickness metres along the view-space normal, projected
+  at the surface's depth (Laan Eq. 15 in world units; 0.25 is about 1 − 1/1.33, water's deviation for small
+  tilts), up to `maxRefractionThickness`. Where the displaced sample lies in front of the fluid, the undisplaced one
+  is used, so objects in front never show through.
+- **URP without a renderer feature.** `FluidSurfaceRenderer` registers with a static list, and the pass is enqueued
+  from `RenderPipelineManager.beginCameraRendering` before the transparents. It copies the camera colour at full
+  resolution for the refraction. All renderers share the fluid buffers, at the largest resolution scale among them,
+  and the largest iteration count. At most 8 renderers and 8 group appearances per renderer.
+- **Colours per fluid.** The thickness pass adds absorption × length and colour × mean absorption × length per
+  particle group. Where fluids mix, their absorptions add and their colours blend by how much each absorbs.
+
+**Redesigned after a first run** (listed for transparency; the reasons are in the test comments):
+- **Splatting test.** It first required that no fluid depth lies at or behind the scene. After the halos in play
+  mode, the depth pass ignores the scene. The test now compares with the scene plane present and checks that the
+  fluid behind it is splatted like the rest. The composite test checks that the scene hides it.
+- **Resting pool**, three changes. The bounds are unchanged.
+  - Settled for 10 s instead of 3 s. After 3 s the fastest particle still moved at 0.11 m/s (mean 0.03 m/s): the
+    lattice the water starts on rearranges slowly.
+  - The "at rest" precondition takes the 99th percentile of the speeds instead of the maximum. Single surface
+    particles keep jittering: the fastest moved at 0.051 and 0.029 m/s in two runs at 10 s, against the bound of
+    0.05 m/s.
+  - Physical surface from the top particles (no particle above within 1.5r horizontally) instead of the highest
+    particle per 2r column cell. In some cells that maximum fell into the second layer and read 0.56 r too low. The
+    first runs reported +0.38 r, the correct estimator −0.09 r.
+- **Sample scene.** "Surface and particles side by side" became the P key: one simulation shows both views of the
+  same frame (pause in the HUD). Two cameras side by side would need per-camera filtering of the particle renderer,
+  and a second simulation would halve the particle budget.
+
+**Open points:**
+- **Neighbour lists at the start of the step limit small particles** (phase 6 behaviour, found while sizing scene
+  07).
+  - A dam break 0.45 m high with r = 0.8 cm, at 2 substeps × 4 iterations per 1/60 s: after 1.5 s, 1 % of the
+    particles moved faster than 8.8 m/s (fastest 11.4 m/s), up to 3.5 m high. At 120 steps per second × 10
+    iterations the 99th percentile was 7.9 m/s, and even at 240 steps per second the fastest particle reached
+    13 m/s.
+  - With r = 1.25 cm at 240 steps per second it is 1.9 m/s at the 99.9th percentile. In the scene's dam break (water
+    0.3 m high) the fastest particle reaches 3.5 m/s, and 6 of 12 096 particles leave the tub. With water 0.44 m
+    high, about 300 particles splashed over the 0.55 m rim.
+  - The cause is that the lists are built from the positions at the start of the step, with a margin of 0.5r. A
+    particle moving faster than about margin / step meets neighbours that are not listed.
+  - Flex Alg. 1 and PBF Alg. 1 find neighbours at the predicted positions. Doing the same would allow larger steps
+    and PBF's configuration for Fig. 1 (128k particles, 2 sub-steps, 3 iterations); scene 07 now has 12k.
+- The refraction fallback at objects in the fluid (see the screenshots above).
+- Only the front surface is shaded. Fluid behind it shows through refraction of the background, not as a second
+  surface (a limit of screen-space methods).
 
 ### Phase 8: Gases and diffuse particles
 
@@ -842,6 +1060,7 @@ Assets/unified-solver/
     Actors/       cloth, rope and body instances, topology, body shapes, procedural meshes, components
     Fluids/       fluid instances and shapes, emitters, drains, kernel constants, components
     Rendering/    particle renderer, cloth and rope mesh drawer, instanced body drawer
+      FluidSurface/ fluid surface: anisotropic kernels, screen-space pipeline, URP pass, component
     Shaders/      HLSL includes; Resources/UnifiedSolver/ holds the shaders loaded at runtime
     Diagnostics/  debug HUD
   Editor/       editor tooling (UnifiedSolver.EditorTools)

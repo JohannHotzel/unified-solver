@@ -22,6 +22,9 @@ namespace UnifiedSolver
         public const string SolverMeshShaderPath = "UnifiedSolver/SolverMesh";
         public const string ShapeMatchingPath = "UnifiedSolver/ShapeMatching";
         public const string FluidsPath = "UnifiedSolver/Fluids";
+        public const string FluidAnisotropyPath = "UnifiedSolver/FluidAnisotropy";
+        public const string FluidSmoothingPath = "UnifiedSolver/FluidSmoothing";
+        public const string FluidSurfacePath = "UnifiedSolver/FluidSurface";
 
         public const int ThreadGroupSize = 64;
 

@@ -1,0 +1,178 @@
+// Anisotropic kernels for rendering the fluid surface (Yu & Turk 2010, "Reconstructing Surfaces of Particle-Based
+// Fluids Using Anisotropic Kernels", the method PBF §7 renders with).
+//
+// Per fluid particle i, over its fluid neighbours j within the radius R (Yu & Turk §4.2, with weights Eq. 11):
+//   w_ij = 1 - (|x_i - x_j| / R)^3
+//   x_i^w = sum_j w_ij x_j / sum_j w_ij                                        (Eq. 10, the particle itself included)
+//   C_i = sum_j w_ij (x_j - x_i^w)(x_j - x_i^w)^T / sum_j w_ij                  (Eq. 9)
+//   smoothed centre  x_i' = (1 - lambda) x_i + lambda x_i^w                     (Eq. 6, Laplacian smoothing)
+//   C_i = R Sigma R^T with sigma_1 >= sigma_2 >= sigma_3                       (Eq. 12-13)
+//   sigma_k' = max(sigma_k, sigma_1 / k_r), scaled by k_s                       (Eq. 14-15)
+//   at most N_eps neighbours: a sphere of radius _IsolatedRadius instead     (Eq. 15, k_n)
+// The kernel of particle i is G_i = R Sigma'^-1 R^T / h (Eq. 16): an ellipsoid whose radius along axis k is
+// proportional to k_s sigma_k'. Here k_s = 1 / sigma_0, with sigma_0 the variance per axis of a full neighbourhood on the
+// rest lattice, so a particle inside the fluid gets the sphere of radius _RadiusScale (Yu & Turk: |k_s C| ~ 1 inside).
+// _RadiusScale is chosen so that a flat face of the lattice renders at the physical surface (FluidSurfaceMath).
+//
+// The neighbours are the solver's lists from the last step (Neighbors.compute): every particle within the fluid
+// kernel radius plus the margin of a fluid particle. R is the kernel radius h = 4r, the support of the SPH kernel as
+// in Yu & Turk, whose r_i = 2 h_i is the support of their cubic spline. Only fluid neighbours count.
+//
+// Output per particle slot, four float4: the smoothed centre (w 1 for a drawn particle, 0 otherwise), then the three
+// axes of the ellipsoid scaled by their radii (mutually orthogonal), all in solver space.
+
+#pragma kernel Anisotropy
+
+#include "../../SolverCommon.hlsl"
+
+StructuredBuffer<float4> _Positions;    // xyz position, w inverse mass
+StructuredBuffer<int> _Phases;
+StructuredBuffer<uint> _ActiveSlots;
+uint _ActiveCount;
+StructuredBuffer<uint> _Neighbors;
+StructuredBuffer<uint> _NeighborCounts;
+RWStructuredBuffer<float4> _Ellipsoids; // 4 per slot, see above
+
+float _AnisotropyRadius;    // R
+float _Smoothing;           // lambda of Eq. 6
+float _InvSigma0;           // k_s
+float _MaxAnisotropy;       // k_r
+float _IsolatedRadius;      // radius of an isolated particle, in metres
+uint _IsolatedNeighbors;    // N_eps: a particle with at most this many neighbours is a sphere
+float _RadiusScale;         // radius of a particle inside the fluid, in metres
+
+// One Jacobi rotation of the symmetric matrix a (a_pp, a_qq, a_pq; a_rp, a_rq towards the third index r) that zeroes
+// a_pq, applied to the eigenvector columns vp, vq as well (Numerical Recipes §11.1).
+void JacobiRotate(inout float app, inout float aqq, inout float apq, inout float arp, inout float arq,
+    inout float3 vp, inout float3 vq)
+{
+    if (abs(apq) < 1e-30)
+        return;
+    float theta = (aqq - app) / (2.0 * apq);
+    float t = (theta >= 0.0 ? 1.0 : -1.0) / (abs(theta) + sqrt(theta * theta + 1.0));
+    float c = rsqrt(t * t + 1.0);
+    float s = t * c;
+    app -= t * apq;
+    aqq += t * apq;
+    apq = 0.0;
+    float rp = arp;
+    float rq = arq;
+    arp = c * rp - s * rq;
+    arq = s * rp + c * rq;
+    float3 p = vp;
+    float3 q = vq;
+    vp = c * p - s * q;
+    vq = s * p + c * q;
+}
+
+// Eigenvalues (descending) and unit eigenvectors (columns e0, e1, e2) of the symmetric 3x3 matrix
+// (a00 a01 a02; a01 a11 a12; a02 a12 a22) by cyclic Jacobi sweeps.
+void SymmetricEigen(float a00, float a01, float a02, float a11, float a12, float a22,
+    out float3 values, out float3 e0, out float3 e1, out float3 e2)
+{
+    e0 = float3(1.0, 0.0, 0.0);
+    e1 = float3(0.0, 1.0, 0.0);
+    e2 = float3(0.0, 0.0, 1.0);
+    [unroll]
+    for (int sweep = 0; sweep < 6; sweep++)
+    {
+        JacobiRotate(a00, a11, a01, a02, a12, e0, e1);  // p = 0, q = 1, r = 2
+        JacobiRotate(a00, a22, a02, a01, a12, e0, e2);  // p = 0, q = 2, r = 1
+        JacobiRotate(a11, a22, a12, a01, a02, e1, e2);  // p = 1, q = 2, r = 0
+    }
+    values = float3(a00, a11, a22);
+
+    // Sort descending, eigenvectors along.
+    float tv;
+    float3 te;
+    if (values.y > values.x) { tv = values.x; values.x = values.y; values.y = tv; te = e0; e0 = e1; e1 = te; }
+    if (values.z > values.x) { tv = values.x; values.x = values.z; values.z = tv; te = e0; e0 = e2; e2 = te; }
+    if (values.z > values.y) { tv = values.y; values.y = values.z; values.z = tv; te = e1; e1 = e2; e2 = te; }
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void Anisotropy(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _ActiveCount)
+        return;
+
+    uint slot = _ActiveSlots[id.x];
+    uint base = slot * 4;
+    int phase = _Phases[slot];
+    float3 xi = _Positions[slot].xyz;
+    if (!IsFluid(phase) || (phase & PHASE_HIDDEN) != 0)
+    {
+        _Ellipsoids[base] = float4(xi, 0.0);
+        _Ellipsoids[base + 1] = 0.0;
+        _Ellipsoids[base + 2] = 0.0;
+        _Ellipsoids[base + 3] = 0.0;
+        return;
+    }
+
+    // Weighted sums relative to x_i, which keeps them small for float precision. The particle itself has weight 1.
+    float radiusSq = _AnisotropyRadius * _AnisotropyRadius;
+    float invRadius = 1.0 / _AnisotropyRadius;
+    float weightSum = 1.0;
+    float3 first = 0.0;
+    float s00 = 0.0, s01 = 0.0, s02 = 0.0, s11 = 0.0, s12 = 0.0, s22 = 0.0;
+    uint neighbors = 0;
+    uint count = min(_NeighborCounts[slot], (uint)MAX_NEIGHBORS);
+    for (uint k = 0; k < count; k++)
+    {
+        uint j = _Neighbors[slot * MAX_NEIGHBORS + k];
+        int phaseJ = _Phases[j];
+        if (!IsFluid(phaseJ) || (phaseJ & PHASE_HIDDEN) != 0)
+            continue;
+        float3 d = _Positions[j].xyz - xi;
+        float distanceSq = dot(d, d);
+        if (distanceSq >= radiusSq)
+            continue;
+        float q = sqrt(distanceSq) * invRadius;
+        float w = 1.0 - q * q * q;
+        weightSum += w;
+        first += w * d;
+        s00 += w * d.x * d.x;
+        s01 += w * d.x * d.y;
+        s02 += w * d.x * d.z;
+        s11 += w * d.y * d.y;
+        s12 += w * d.y * d.z;
+        s22 += w * d.z * d.z;
+        neighbors++;
+    }
+
+    float invWeight = 1.0 / weightSum;
+    float3 mean = first * invWeight;               // x_i^w - x_i
+    float3 center = xi + _Smoothing * mean;        // Eq. 6
+
+    float3 axis0 = float3(1.0, 0.0, 0.0);
+    float3 axis1 = float3(0.0, 1.0, 0.0);
+    float3 axis2 = float3(0.0, 0.0, 1.0);
+    float3 radii = _IsolatedRadius;
+    if (neighbors > _IsolatedNeighbors)
+    {
+        // Covariance about the weighted mean (Eq. 9).
+        float c00 = s00 * invWeight - mean.x * mean.x;
+        float c01 = s01 * invWeight - mean.x * mean.y;
+        float c02 = s02 * invWeight - mean.x * mean.z;
+        float c11 = s11 * invWeight - mean.y * mean.y;
+        float c12 = s12 * invWeight - mean.y * mean.z;
+        float c22 = s22 * invWeight - mean.z * mean.z;
+        float3 sigma;
+        float3 e0, e1, e2;
+        SymmetricEigen(c00, c01, c02, c11, c12, c22, sigma, e0, e1, e2);
+        // Neighbours on top of each other leave no spread to measure: keep the sphere then.
+        if (sigma.x > 1e-8 * radiusSq)
+        {
+            sigma = max(sigma, sigma.x / _MaxAnisotropy);  // Eq. 15
+            radii = (_InvSigma0 * _RadiusScale) * sigma;
+            axis0 = e0;
+            axis1 = e1;
+            axis2 = e2;
+        }
+    }
+
+    _Ellipsoids[base] = float4(center, 1.0);
+    _Ellipsoids[base + 1] = float4(axis0 * radii.x, 0.0);
+    _Ellipsoids[base + 2] = float4(axis1 * radii.y, 0.0);
+    _Ellipsoids[base + 3] = float4(axis2 * radii.z, 0.0);
+}

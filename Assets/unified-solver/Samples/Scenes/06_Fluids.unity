@@ -916,6 +916,7 @@ GameObject:
   - component: {fileID: 862000003}
   - component: {fileID: 862000005}
   - component: {fileID: 862000004}
+  - component: {fileID: 862000007}
   m_Layer: 0
   m_Name: Tank Solver
   m_TagString: Untagged
@@ -987,7 +988,7 @@ MonoBehaviour:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 862000002}
-  m_Enabled: 1
+  m_Enabled: 0
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: b5516111ed6d043cda9a0b8059f82d29, type: 3}
   m_Name: 
@@ -1024,6 +1025,38 @@ Transform:
   - {fileID: 2039021693}
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &862000007
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 862000002}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 12034cec41aea475eae74c562580b8fd, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Rendering.FluidSurfaceRenderer
+  settings:
+    smoothing: 0
+    maxAnisotropy: 4
+    isolatedNeighbors: 6
+    isolatedRadius: 1
+    resolutionScale: 0.5
+    smoothingIterations: 40
+    smoothingLength: 2
+    discontinuityThreshold: 4
+    thicknessSpread: 1
+    appearance:
+      absorption: {x: 2.4, y: 0.65, z: 0.35}
+      color: {r: 0.02, g: 0.12, b: 0.16, a: 1}
+    fresnel: 0.02
+    refraction: 0.25
+    maxRefractionThickness: 0.5
+    specular: 1
+    shininess: 600
+    debugView: 0
+  groupAppearances: []
 --- !u!1 &1008725205
 GameObject:
   m_ObjectHideFlags: 0
@@ -1034,6 +1067,7 @@ GameObject:
   m_Component:
   - component: {fileID: 1008725207}
   - component: {fileID: 1008725206}
+  - component: {fileID: 1008725208}
   m_Layer: 0
   m_Name: Directional Light
   m_TagString: Untagged
@@ -1121,6 +1155,35 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &1008725208
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1008725205}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 474bcb49853aa07438625e644c072ee6, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Unity.RenderPipelines.Universal.Runtime::UnityEngine.Rendering.Universal.UniversalAdditionalLightData
+  m_UsePipelineSettings: 1
+  m_AdditionalLightsShadowResolutionTier: 2
+  m_CustomShadowLayers: 0
+  m_LightCookieSize: {x: 1, y: 1}
+  m_LightCookieOffset: {x: 0, y: 0}
+  m_SoftShadowQuality: 0
+  m_RenderingLayersMask:
+    serializedVersion: 0
+    m_Bits: 1
+  m_ShadowRenderingLayersMask:
+    serializedVersion: 0
+    m_Bits: 1
+  m_Version: 4
+  m_LightLayerMask: 1
+  m_ShadowLayerMask: 1
+  m_RenderingLayers: 1
+  m_ShadowRenderingLayers: 1
 --- !u!1 &1054086244
 GameObject:
   m_ObjectHideFlags: 0
@@ -1314,6 +1377,7 @@ GameObject:
   - component: {fileID: 1117943294}
   - component: {fileID: 1117943295}
   - component: {fileID: 1117943296}
+  - component: {fileID: 1117943297}
   m_Layer: 0
   m_Name: Balloon Solver
   m_TagString: Untagged
@@ -1382,7 +1446,7 @@ MonoBehaviour:
   m_PrefabInstance: {fileID: 0}
   m_PrefabAsset: {fileID: 0}
   m_GameObject: {fileID: 1117943293}
-  m_Enabled: 1
+  m_Enabled: 0
   m_EditorHideFlags: 0
   m_Script: {fileID: 11500000, guid: b5516111ed6d043cda9a0b8059f82d29, type: 3}
   m_Name: 
@@ -1398,6 +1462,38 @@ MonoBehaviour:
   bounds:
     m_Center: {x: 0, y: 0, z: 0}
     m_Extent: {x: 100, y: 100, z: 100}
+--- !u!114 &1117943297
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1117943293}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 12034cec41aea475eae74c562580b8fd, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Rendering.FluidSurfaceRenderer
+  settings:
+    smoothing: 0
+    maxAnisotropy: 4
+    isolatedNeighbors: 6
+    isolatedRadius: 1
+    resolutionScale: 0.5
+    smoothingIterations: 40
+    smoothingLength: 2
+    discontinuityThreshold: 4
+    thicknessSpread: 1
+    appearance:
+      absorption: {x: 2.4, y: 0.65, z: 0.35}
+      color: {r: 0.02, g: 0.12, b: 0.16, a: 1}
+    fresnel: 0.02
+    refraction: 0.25
+    maxRefractionThickness: 0.5
+    specular: 1
+    shininess: 600
+    debugView: 0
+  groupAppearances: []
 --- !u!1 &1259641876
 GameObject:
   m_ObjectHideFlags: 0
@@ -2291,6 +2387,7 @@ GameObject:
   m_Component:
   - component: {fileID: 1634158033}
   - component: {fileID: 1634158032}
+  - component: {fileID: 1634158034}
   m_Layer: 0
   m_Name: Sample
   m_TagString: Untagged
@@ -2334,6 +2431,22 @@ Transform:
   m_Children: []
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &1634158034
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 1634158031}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 03e31f1cb99974eea8ecb7db81475eb9, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: UnifiedSolver.Samples::UnifiedSolver.Samples.FluidViewToggle
+  solvers:
+  - {fileID: 862000003}
+  - {fileID: 1117943295}
+  surface: 1
 --- !u!1 &1657204862
 GameObject:
   m_ObjectHideFlags: 0

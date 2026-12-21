@@ -20,7 +20,15 @@ namespace UnifiedSolver.Diagnostics
         [SerializeField]
         Rect windowRect = new(10f, 10f, 280f, 0f);
 
+        float frameSeconds;   // frame time, smoothed over about 20 frames
+
         void Reset() => solver = GetComponent<Solver>();
+
+        void Update()
+        {
+            float dt = Time.unscaledDeltaTime;
+            frameSeconds = frameSeconds > 0f ? Mathf.Lerp(frameSeconds, dt, 0.05f) : dt;
+        }
 
         void Awake()
         {
@@ -50,6 +58,7 @@ namespace UnifiedSolver.Diagnostics
                 Row("Constraints", $"{core.DistanceConstraintCount} distance");
                 Row("Steps/frame", $"{stats.StepsLastFrame}  (dropped {stats.DroppedSteps})");
                 Row("Sim time", $"{stats.SimulatedTime:F2} s");
+                Row("Frame", frameSeconds > 0f ? $"{frameSeconds * 1000f:F1} ms ({1f / frameSeconds:F0} fps)" : "n/a");
                 Row("CPU", $"{stats.CpuMilliseconds:F3} ms");
                 Row("GPU", float.IsNaN(stats.GpuMilliseconds) ? "n/a" : $"{stats.GpuMilliseconds:F3} ms");
             }

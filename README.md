@@ -30,7 +30,9 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
      R rebuilds.
    - `06_Fluids`: a tank of water with a ball of water dropped into it and boxes that float or sink by their
      density, a stream poured into a drain, and a water balloon that is pulled open after 4 s. T tears the balloon
-     early, R rebuilds.
+     early, P switches between the fluid surface and the particles, R rebuilds.
+   - `07_FluidRendering`: a bunny taking a bath (PBF Fig. 1), with clear water and dyed water released from both
+     ends of the tub, drawn as a fluid surface. P switches to the particles, R lets the water go again.
 3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
    `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
 
@@ -125,7 +127,7 @@ which also work on a bare `SolverCore`.
 `SolverSettings` holds the fluid parameters: XSPH viscosity and vorticity confinement (PBF), surface tension and
 adhesion to solid particles (Akinci et al. 2013), artificial pressure, the weight of solids in the density, and the
 relaxation of the density constraint. A `ParticleRenderer` draws fluid in its own colour; set its filter to
-fluid only when bodies and cloth draw themselves.
+fluid only when bodies and cloth draw themselves. For a liquid surface, see [Fluid rendering](#fluid-rendering).
 
 Tips:
 - **Steps, not substeps.** Neighbours are found once per step, so fluids want short steps: the tests and the
@@ -139,6 +141,44 @@ Tips:
   or the fluid squeezes through the cloth (the sample: 30 kg/m² at r = 2.5 cm).
 - **Pinning and moving particles is infinitely strong.** When pulling cloth open that way, stop before letting go,
   or overstretched edges snap back (see `FluidsSample`).
+
+## Fluid rendering
+
+Add **Unified Solver → Fluid Surface Renderer** to a solver to draw its fluid as a smooth liquid surface instead of
+particles, as PBF §7 does:
+1. Every fluid particle becomes an ellipsoid stretched along the fluid's surface (Yu & Turk 2010).
+2. The ellipsoids are splatted into a depth buffer.
+3. The depth is smoothed by screen-space curvature flow.
+4. The result is shaded with Fresnel reflection, refraction and absorption by the fluid's thickness
+   (van der Laan et al. 2009).
+
+It works with the Universal Render Pipeline through the render graph. Every game and scene view camera draws it
+with no renderer feature to add, and a camera draws the renderers on the layers in its culling mask. Set the
+solver's `ParticleRenderer` to draw all particles but fluid, or disable it, so the fluid is not drawn twice.
+
+The settings group as follows:
+- **Particles:** how anisotropic the ellipsoids may get, and when a particle counts as isolated and becomes a small
+  sphere.
+- **Screen space:** the resolution of the fluid buffers, and the number and reach of the smoothing iterations.
+- **Shading:**
+  - the colour and absorption per metre of the fluid
+  - Fresnel reflectance and refraction strength
+  - the highlight
+- **Debug:** a debug view of the normals, the thickness or the bare shape.
+
+Fluids of other particle groups get their own appearance in the renderer's group list, such as dyed water next to
+clear water.
+
+Tips:
+- **Clear water absorbs red most.** The default appearance absorbs 2.4, 0.65 and 0.35 per metre in red, green and
+  blue. Raise all three for murky liquids. Give the colour a bright value for milky or opaque ones.
+- **Smoothing** (λ of Yu & Turk) is off by default. The curvature flow smooths the surface instead, and above
+  about 0.25 particles below the surface start to show through.
+- **Half resolution** (the default) is about four times cheaper and smooths further for the same number of
+  iterations.
+- **Performance:** the fluid pass is cheaper than the solver. At 240 steps per second, keep a solver step below
+  about 3 ms for 60 fps, or the frame needs more steps than it has time for. Scene 07 runs 12k particles; on the
+  Mac it was developed on, a step with 25k particles takes about 4 ms.
 
 ## Colliders
 
@@ -169,3 +209,5 @@ Assets/unified-solver/
 - Macklin, M. et al. (2019). *Small Steps in Physics Simulation*.
 - Müller, M. et al. (2016). *A Robust Method to Extract the Rotational Part of Deformations*.
 - Akinci, N., Akinci, G. & Teschner, M. (2013). *Versatile Surface Tension and Adhesion for SPH Fluids*.
+- Yu, J. & Turk, G. (2010). *Reconstructing Surfaces of Particle-Based Fluids Using Anisotropic Kernels*.
+- van der Laan, W. J., Green, S. & Sainz, M. (2009). *Screen Space Fluid Rendering with Curvature Flow*.
