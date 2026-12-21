@@ -50,32 +50,83 @@ These decisions apply to every phase.
    (`AsyncGPUReadback`).
 10. **Metal compatible.** No float atomics, no 64-bit atomics, wave intrinsics only as an optional fast path.
 
-## Open follow-ups
+## Open points
 
-Small open items from earlier phases. They do not block the next phase. Each one gets its own small work package,
-and the bounds stay unchanged.
+All open points of the phases in one list (2026-12-21). They are looked at together after the last phase and do
+not block the next one. Details are in the phase sections, and the bounds of failing tests stay unchanged.
 
-- **Buoyancy test (phase 6)** fails in about half of the runs: fluid particles trapped under the heavy ball hold it
-  about 7 cm above the ground. Accepted in the phase 6 review (2026-12-20) as a small open item. Possible fixes: a
-  squeeze-out of fluid between solids, or rest overlap for bodies.
-- **Pile test (phase 5)** fails: rings in a pile of 1000 interpenetrate and do not come to rest at 8 × 1. Possible
+**Failing acceptance tests**
+- **Pile (phase 5)** fails: rings in a pile of 1000 interpenetrate and do not come to rest at 8 × 1. Possible
   fixes: more iterations for piles, rest overlap, or a better body response.
-- Rest overlap is named for both, so one work package may fix both.
-- **Particles slip under walls that end at the ground** (found in the follow-up after phase 7). A box collider
-  pushes a particle to its nearest face. A particle pushed into a wall deeper than its height above the ground is
-  nearest to the wall's bottom face: the wall pushes it down, the ground pushes it back up, and it slides under the
-  wall. Thin walls flip the same way once a particle passes their middle. In the dam break at 120 steps per second,
-  particles left the tank from the moment the front hit the far wall (3.5 m/s, 3 cm per step). Possible fix: take
-  the contact normal from the position at the start of the substep, where the particle was still outside (like
-  Flex's contact planes), instead of the nearest face of the current position.
-- **3 density iterations at 2 steps per frame are unstable in deep water** (found in the same follow-up). A column
-  0.45 m high (22 layers of r = 1 cm) blew up at its bottom after 0.1 s, with either neighbour search and also with
-  a fluid relaxation of up to 0.3. PBF runs Fig. 1 with 3 iterations; here it takes 4. Candidates: the Spiky
-  kernel in the density (PBF uses Poly6 there), the boundary density of the ground.
-- **Ball drop test (phase 6)** fails now and then: "a particle left the box". When the crater closes (t ≈ 1.25 s),
-  a jet throws single particles at 8–9 m/s up to 5 m high, over the 4 m walls. Measured in 5 runs with each
-  neighbour search, it is the same (fastest 7.9–9.4 m/s before, 7.6–8.9 m/s after; one run each with a particle
-  outside). Open whether the jet is physical (a Worthington jet) or an artefact of the solver.
+- **Buoyancy (phase 6)** fails in about half of the runs: fluid particles trapped under the heavy ball hold it about
+  7 cm above the ground. Possible fixes: a squeeze-out of fluid between solids, or rest overlap for bodies. Rest
+  overlap is named for both tests, so one work package may fix both.
+- **Ball drop (phase 6)** fails now and then: "a particle left the box". When the crater closes (t ≈ 1.25 s), a jet
+  throws single particles at 8–9 m/s up to 5 m high, over the 4 m walls. It is the same with both neighbour searches
+  (5 runs each, one each with a particle outside). Open whether the jet is physical (a Worthington jet) or an
+  artefact of the solver.
+
+**Solver**
+- **Particles slip under walls that end at the ground** (follow-up after phase 7).
+  - A box collider pushes a particle to its nearest face. A particle pushed into a wall deeper than its height above
+    the ground is nearest to the wall's bottom face. The wall pushes it down, the ground pushes it back up, and it
+    slides under the wall.
+  - Thin walls flip the same way once a particle passes their middle.
+  - In the dam break at 120 steps per second, particles left the tank from the moment the front hit the far wall
+    (3.5 m/s, 3 cm per step).
+  - Possible fix: take the contact normal from the position at the start of the substep, where the particle was
+    still outside (like Flex's contact planes), instead of the nearest face of the current position.
+- **3 density iterations at 2 steps per frame are unstable in deep water** (follow-up after phase 7).
+  - A column 0.45 m high (22 layers of r = 1 cm) blew up at its bottom after 0.1 s, with either neighbour search
+    and also with a fluid relaxation of up to 0.3.
+  - PBF runs Fig. 1 with 3 iterations; here it takes 4.
+  - Candidates: the Spiky kernel in the density (PBF uses Poly6 there), the boundary density of the ground.
+- **Balloons under over-pressure spin themselves up** (phase 4), from the fixed colour order of the Gauss-Seidel
+  sweep. The sample uses pressure 1, and `FloatingBalloon_DoesNotSpinItselfUp(1.2)` is ignored.
+- **Iterations above 1 stiffen soft bodies** (phase 5): the compliant goal update is applied in every iteration
+  without accumulating λ.
+- **Results vary in the last bits from run to run** (phases 2 and 6): atomics in the neighbour grid, so chaotic
+  scenes do not repeat exactly.
+- **The collision margin could shrink** (follow-up after phase 7). It now only covers the corrections within a step,
+  and 0.25 r would shorten the fluid's lists to 84 %. Not tried.
+
+**Ropes and cloth (phase 4)**
+- **Rope snap-back** after a break: the residual stretch is released like a rubber band. More substeps reduce it.
+- **Drape micro-jitter** where a sheet touches itself: a few particles keep moving at mm/s.
+- **Coarse meshes are not closed for collisions:** mesh edges must be at most 2r.
+- **End weights are drawn at the particle radius**, so they look small.
+
+**Bodies (phase 5)**
+- **Plasticity needs compliance > 0.**
+- **No kinematic body particles:** animated bodies have to be colliders.
+- **Spacing exactly 2r:** resting contacts are bumpy, and bodies nest by a few mm.
+- **Voxelization at creation** takes a few ms for the bunny. Large meshes would want an editor bake.
+- **No rolling resistance.**
+- **Soft bodies sag by (N/K)·g·α** and need damping to settle.
+
+**Fluids (phase 6)**
+- **Surface tension** has to be scaled down by hand for large particles (γ ≤ 0.1 at r = 2.5 cm). An emitter could
+  hold its newest layer like a nozzle wall.
+- **No friction or adhesion between fluid and colliders or the ground:** droplets that leave a container slide
+  away.
+- **Water balloons:**
+  - the skin has to be about 100 times heavier than rubber;
+  - drops from 3 m spray through the cloth;
+  - a pulled balloon that is not held drags along instead of tearing;
+  - tears run at one edge per time step.
+- **Drains are boxes**, read back once per frame with a fixed budget.
+
+**Rendering (phase 7)**
+- **The refraction fallback** at objects in the fluid.
+- **Only the front surface is shaded:** fluid behind it shows only through refraction, a limit of screen-space
+  methods.
+- **Blocky pixels at thin sheets and spray**, from the half-resolution buffers (seen in the follow-up after phase 7).
+
+**Infrastructure and performance**
+- **Ring buffer warning** when hundreds of `Step()` calls run in one frame, in long EditMode tests and editor scripts
+  (phase 4).
+- **No physical reordering by cell** (phase 2). Revisit with a frame capture once scenes are large.
+- **Convex hulls are deferred** (phase 3).
 
 ## Phases
 
@@ -780,7 +831,7 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 
 **Open points:**
 - **The buoyancy test fails intermittently** (see above): fluid trapped under a heavy body can carry it. Accepted
-  in review as a small open item, see [Open follow-ups](#open-follow-ups).
+  in review as a small open item, see [Open points](#open-points).
 - **Results vary in the last bits from run to run** (atomics in the neighbour grid), so chaotic scenes such as
   sinking bodies do not repeat exactly.
 - **Rendering:** fluid is drawn as spheres. A layer thinner than a particle (the balloon's 58 l spread over the
@@ -1053,7 +1104,7 @@ The first open point above, done after the phase 7 review (2026-12-21) as a work
     - new search: 5.8 m/s, 8.5 m/s, 24 %;
     - both had particles outside from frame 6.
 
-    Two causes besides the neighbour search, both now open follow-ups:
+    Two causes besides the neighbour search, both now in the [open points](#open-points):
     - With 3 iterations the column blew up at its bottom after 0.1 s. With 4 to 10 it stays calm.
     - Particles slipped under the walls. The test's walls now reach 0.2 m below the ground (`Walls(…, below)`).
   - PBF's dam break configuration (Table 1: 4 steps × 3 iterations per frame) holds the same column with walls on
@@ -1061,7 +1112,7 @@ The first open point above, done after the phase 7 review (2026-12-21) as a work
 - [x] **Full EditMode suite:** 134 passed, 1 skipped, 3 failed:
   - the phase 5 ring pile (0.054 m/s at rest, bound 0.05);
   - the phase 6 buoyancy test, intermittent as before;
-  - the phase 6 ball drop: a particle left the box. The same happens with the old search (see open follow-ups).
+  - the phase 6 ball drop: a particle left the box. The same happens with the old search (see open points).
 - [x] **Scene 07 now runs 120 steps per second with r = 1.1 cm: 17 794 particles** (was 240 and 1.25 cm, 12 096).
   - Measured on the scene's dam break: both fluids, the bunny, walls on the ground, water 0.3 m high, 4 s, every
     4th frame.

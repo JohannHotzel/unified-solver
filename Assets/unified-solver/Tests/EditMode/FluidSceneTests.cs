@@ -133,7 +133,7 @@ namespace UnifiedSolver.Tests
         ///    unstable at their bottom after 0.1 s, also with a softer fluid relaxation.
         ///  - Walls that end at the ground let particles out. A particle pushed into such a wall deeper than its
         ///    height above the ground is nearest to the wall's bottom face, which pushes it under the wall (ROADMAP,
-        ///    open follow-ups).
+        ///    open points).
         /// </summary>
         [Test]
         public void DamBreak_TwoStepsPerFrame_ThrowsNoParticles()
