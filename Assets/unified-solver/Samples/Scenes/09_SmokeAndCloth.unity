@@ -552,7 +552,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Solver
   settings:
-    timeStep: 0.008333334
+    timeStep: 0.02
     substeps: 1
     iterations: 6
     relaxation: 1
