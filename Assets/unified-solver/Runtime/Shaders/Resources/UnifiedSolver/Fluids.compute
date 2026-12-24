@@ -65,6 +65,7 @@ uint _ActiveCount;
 // DiffuseCommon.hlsl.
 StructuredBuffer<uint> _SortedSlots;
 StructuredBuffer<float4> _SortedVelocities;
+StructuredBuffer<float4> _SortedPrevPositions;   // positions at the start of the substep
 StructuredBuffer<int> _SortedPhases;
 RWStructuredBuffer<float4> _SortedGasStates;
 StructuredBuffer<uint> _Neighbors;
@@ -73,6 +74,7 @@ StructuredBuffer<uint2> _NeighborCounts;
 // Results of the kernels, per sorted index.
 RWStructuredBuffer<float> _FluidDensities;       // rho_i / rho_0 of fluid particles, 0 for others
 RWStructuredBuffer<float> _FluidLambdas;         // lambda_i of fluid particles, 0 for others
+RWStructuredBuffer<float> _FluidAllowed;         // compression that may remain after this substep
 RWStructuredBuffer<float4> _FluidNormals;        // xyz: Akinci's surface normal n_i
 RWStructuredBuffer<float4> _FluidVorticity;      // xyz: vorticity omega_i, w: |omega_i|
 RWStructuredBuffer<float4> _FluidBoundary;       // xyz: s grad B of the shapes and ground, w: s B (BoundaryDensity)
@@ -85,6 +87,10 @@ float _SpikyCoefficient;        // 45 / (pi h^4)
 float _InvRestDensity;          // 1 / rho_0, the Spiky sum over the rest lattice
 float _SolidWeight;             // s, Flex Eq. 27
 float _Regularization;          // epsilon per unit inverse mass, PBF Eq. 11
+uint _FirstIteration;           // 1 in the first iteration of a substep
+float _CompressionDecay;        // e^(-dt / T), 0 for T = 0; see AllowedCompression
+float _CompressionStep;         // R dt, see AllowedCompression
+float _ColliderT0;              // fraction of the frame at the start of the substep
 float _ArtificialPressureScale; // k / G, see FluidDeltas
 float _InvArtificialPressureW;  // 1 / W(dq), dq = 0.2 h (PBF Eq. 13)
 float _ViscosityBlend;          // c of PBF Eq. 17 for one substep
@@ -187,8 +193,9 @@ void AddHalfSpace(float b, float3 g, inout float free, inout float3 gradient)
     free *= 1.0 - fraction;
 }
 
-// Density that the ground plane and the collision shapes near x add (BoundaryDensity), and its gradient.
-float ShapesDensity(float3 x, out float3 gradient)
+// Density that the ground plane and the collision shapes near x add (BoundaryDensity), and its gradient, with the shapes
+// where they are at the fraction time of the frame.
+float ShapesDensity(float3 x, float time, out float3 gradient)
 {
     float free = 1.0;
     gradient = 0.0;
@@ -203,7 +210,7 @@ float ShapesDensity(float3 x, out float3 gradient)
         GpuCollider c = _Colliders[k];
         float3 position;
         float4 rotation;
-        ColliderPose(c, _ColliderT1, position, rotation);
+        ColliderPose(c, time, position, rotation);
         float3 local = InverseRotateVector(rotation, x - position);
         // size.w bounds the shape around its origin; negative means unbounded (plane).
         float reach = c.size.w + _KernelRadius;
@@ -217,6 +224,28 @@ float ShapesDensity(float3 x, out float3 gradient)
         AddHalfSpace(b, derivative * RotateVector(rotation, localNormal), free, gradient);
     }
     return (1.0 - free) / _InvRestDensity;
+}
+
+// Compression C_n that fluid particle i has at the start of the substep only fades over the time T: C_n e^(-dt / T) - R dt
+// of it may be left at the end. Removed at once, it moves the particles by some dx and so gives them the velocity
+// dx / dt, the more the shorter the substep: a dam break of particles of 1 cm flew off its far wall at 10 m/s with 10
+// substeps and at 25 m/s with 20, and with one iteration even water at rest boiled. Contacts have the same bound in
+// _MaxDepenetrationSpeed. The rate R lets small compressions, such as that of gravity in one substep, vanish at once, or
+// deep water would sag.
+float AllowedCompression(uint i)
+{
+    float3 start = _SortedPrevPositions[i].xyz;
+    float sum = Spiky(0.0);
+    uint neighborCount = min(_NeighborCounts[i].x, MAX_NEIGHBORS);
+    uint solids = _NeighborCounts[i].y;
+    for (uint k = 0; k < neighborCount; k++)
+    {
+        float r = length(start - _SortedPrevPositions[_Neighbors[NeighborEntry(i, k)]].xyz);
+        sum += (k < solids ? _SolidWeight : 1.0) * Spiky(min(r, _KernelRadius));
+    }
+    float3 unused;
+    sum += _SolidWeight * ShapesDensity(start, _ColliderT0, unused);
+    return max(_CompressionDecay * (sum * _InvRestDensity - 1.0) - _CompressionStep, 0.0);
 }
 
 // Density constraint of every fluid particle: rho_i (PBF Eq. 2 with Flex Eq. 27 and the shapes, ShapesDensity), C_i,
@@ -260,12 +289,16 @@ void FluidLambdas(uint3 id : SV_DispatchThreadID)
             }
         }
         float3 shapesGradient;
-        float shapes = ShapesDensity(xi.xyz, shapesGradient);
+        float shapes = ShapesDensity(xi.xyz, _ColliderT1, shapesGradient);
         boundary = _SolidWeight * float4(shapesGradient, shapes);
         sum += boundary.w;
         gradientI += boundary.xyz;
         density = sum * _InvRestDensity;
         float c = density - 1.0;
+        // Less than one substep may remove needs no allowance, which saves most particles the second loop.
+        if (_FirstIteration != 0)
+            _FluidAllowed[i] = c > _CompressionStep ? AllowedCompression(i) : 0.0;
+        c -= _FluidAllowed[i];
         float denominator = (xi.w * dot(gradientI, gradientI) + otherTerms) * _InvRestDensity * _InvRestDensity
             + _Regularization * xi.w;
         if (c > 0.0 && denominator > 0.0)

@@ -90,7 +90,7 @@ depends on what is in it. These settings are stable at 0.02 s:
 | Gas with cloth and bodies | 3 × 6 | 09 |
 | Everything together | 6 × 4 | 10 |
 
-The default of 10 × 1 suits chains, not fluids: with a single iteration they blow apart. Rendering shows the last step
+The default of 10 × 1 suits chains and also holds water up to about 20 particle layers deep. Rendering shows the last step
 without interpolating between steps, so on a 60 Hz display about every sixth frame repeats the previous one.
 
 ## Cloth and ropes
@@ -168,12 +168,15 @@ relaxation of the density constraint. A `ParticleRenderer` draws fluid in its ow
 fluid only when bodies and cloth draw themselves. For a liquid surface, see [Fluid rendering](#fluid-rendering).
 
 Tips:
-- **Substeps and iterations.** Fluids need several iterations in every substep, and a few substeps per step:
-  - 3 substeps with 4 iterations at a time step of 0.02 s, as in scene 07, hold a dam break 0.45 m deep;
+- **Substeps and iterations.** What counts is their product and the depth of the fluid in particle layers. At a time step
+  of 0.02 s:
+  - 3 substeps with 4 iterations, as in scene 07, and the default of 10 with 1 hold a dam break of 23 layers;
   - 4 substeps with 10 iterations, as in scene 06, keep a ball of water dropped into a pool within 1 % of the
     rest density;
-  - 1 substep at 0.02 s is too coarse: with 4 iterations the water explodes, with 10 it keeps throwing drops;
-  - 1 iteration per substep, the setting for ropes and granular materials, blows fluids apart at any substep count.
+  - 46 layers need about 20 substeps with 2 iterations;
+  - 1 substep, or 3 with 1 iteration, is too coarse.
+- **Fluid Expansion Time** is how long strongly compressed fluid takes to expand. At 0 it expands at once, which throws
+  particles away, the harder the shorter the substeps.
 - **Surface tension** of Akinci's γ = 1 is meant for millimetre particles. Its accelerations do not shrink with the
   particle size, so centimetre particles want γ ≤ 0.1 (the sample uses 0.05). Stronger tension pulls thin streams
   apart and back into the emitter.

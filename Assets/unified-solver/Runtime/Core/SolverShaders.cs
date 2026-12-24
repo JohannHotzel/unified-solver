@@ -121,7 +121,6 @@ namespace UnifiedSolver
         public static readonly int Displacements = Shader.PropertyToID("_Displacements");
         public static readonly int RangeStart = Shader.PropertyToID("_RangeStart");
         public static readonly int RangeCount = Shader.PropertyToID("_RangeCount");
-        public static readonly int FirstIteration = Shader.PropertyToID("_FirstIteration");
         public static readonly int LastIteration = Shader.PropertyToID("_LastIteration");
         public static readonly int ForceSmoothing = Shader.PropertyToID("_ForceSmoothing");
         public static readonly int BreakGroups = Shader.PropertyToID("_BreakGroups");
@@ -164,6 +163,10 @@ namespace UnifiedSolver
         public static readonly int ParticleBodies = Shader.PropertyToID("_ParticleBodies");
         public static readonly int BodyIndices = Shader.PropertyToID("_BodyIndices");
         public static readonly int FluidDensities = Shader.PropertyToID("_FluidDensities");
+        public static readonly int FluidAllowed = Shader.PropertyToID("_FluidAllowed");
+        public static readonly int FirstIteration = Shader.PropertyToID("_FirstIteration");
+        public static readonly int CompressionStep = Shader.PropertyToID("_CompressionStep");
+        public static readonly int CompressionDecay = Shader.PropertyToID("_CompressionDecay");
         public static readonly int FluidLambdas = Shader.PropertyToID("_FluidLambdas");
         public static readonly int FluidNormals = Shader.PropertyToID("_FluidNormals");
         public static readonly int FluidVorticity = Shader.PropertyToID("_FluidVorticity");

@@ -122,6 +122,53 @@ namespace UnifiedSolver.Tests
         }
 
         /// <summary>
+        /// Water stays calm in a tank with the time step, substeps and iterations of new solver settings, and with those
+        /// of the sample scenes: a column of 23 layers of r = 1 cm. In the last 0.5 s of 2 s no particle is faster than
+        /// 1 m/s, and the mean height is at least 95 % of the initial one and at most 101 %. (These bounds were chosen after
+        /// trying out the settings: with 10 × 1 the water boiled at 17–30 m/s before.)
+        /// </summary>
+        [TestCase(10, 1)]
+        [TestCase(3, 4)]
+        public void WaterAtRest_StaysCalm(int substeps, int iterations)
+        {
+            const float r = 0.01f, height = 0.46f, halfX = 0.18f, halfZ = 0.08f;
+            var defaults = new SolverSettings();
+            if (substeps == 10)
+            {
+                Assert.That((defaults.substeps, defaults.iterations), Is.EqualTo((substeps, iterations)),
+                    "the default settings");
+            }
+            var settings = new SolverSettings
+            {
+                maxParticles = 8192, particleRadius = r, substeps = substeps, iterations = iterations,
+            };
+            using var core = new SolverCore(settings);
+            core.SetColliders(Walls(halfX, halfZ, 3f * height));
+            using var fluid = new FluidInstance(core, FluidSettings.Default);
+            Assert.That(fluid.Add(FluidShapes.Box(new Vector3(0f, 0.5f * height, 0f), Quaternion.identity,
+                new Vector3(2f * halfX, height, 2f * halfZ), r), Vector3.zero), Is.True);
+            var particles = new ParticleState[core.ParticleCapacity];
+            var slots = new List<int>(fluid.Slots);
+            float fastest = 0f;
+            for (int step = 0; step < 100; step++)
+            {
+                core.Step();
+                if (step < 75)
+                    continue;
+                core.ReadParticles(particles);
+                foreach (int slot in slots)
+                    fastest = Mathf.Max(fastest, particles[slot].velocity.magnitude);
+            }
+            float mean = 0f;
+            foreach (int slot in slots)
+                mean += particles[slot].position.y / slots.Count;
+            float level = mean / (0.5f * height);
+            TestContext.WriteLine($"{substeps} x {iterations}: fastest {fastest:F2} m/s, mean height {level:P1}");
+            Assert.That(fastest, Is.LessThanOrEqualTo(1f), "fastest particle");
+            Assert.That(level, Is.InRange(0.95f, 1.01f), "mean height");
+        }
+
+        /// <summary>
         /// A dam break at PBF's step rate for Fig. 1 (2 steps per frame of 1/60 s), with 4 density iterations per
         /// step: a water column H = 0.45 m high and 0.5 m long at one end of a tank 1.6 m long and 0.3 m wide,
         /// r = 1 cm, 3 s, walls 3H high that reach 0.2 m below the ground. The front of a dam break on a dry bed
@@ -139,11 +186,13 @@ namespace UnifiedSolver.Tests
         ///    height above the ground is nearest to the wall's bottom face, which pushes it under the wall (ROADMAP,
         ///    open points).
         /// The second case is the solver of the fluid rendering scene: one step of 0.02 s per frame with 3 substeps of
-        /// 4 iterations, with the same bounds.
+        /// 4 iterations, with the same bounds. The last case is the solver's default of 10 substeps of 1 iteration,
+        /// which used to throw the water about at 24 m/s (ROADMAP, work package 4).
         /// </summary>
-        [TestCase(1f / 120f, 1, 2, 180)]
-        [TestCase(0.02f, 3, 1, 150)]
-        public void DamBreak_ThrowsNoParticles(float timeStep, int substeps, int stepsPerFrame, int frames)
+        [TestCase(1f / 120f, 1, 4, 2, 180)]
+        [TestCase(0.02f, 3, 4, 1, 150)]
+        [TestCase(0.02f, 10, 1, 1, 150)]
+        public void DamBreak_ThrowsNoParticles(float timeStep, int substeps, int iterations, int stepsPerFrame, int frames)
         {
             const float r = 0.01f;
             const float height = 0.45f;
@@ -153,7 +202,7 @@ namespace UnifiedSolver.Tests
             SolverSettings settings = PbfSettings(16384, r);
             settings.timeStep = timeStep;
             settings.substeps = substeps;
-            settings.iterations = 4;
+            settings.iterations = iterations;
             float frameTime = timeStep * stepsPerFrame;
             using var core = new SolverCore(settings);
             core.SetColliders(Walls(halfX, halfZ, 3f * height, below: 0.2f));

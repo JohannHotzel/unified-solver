@@ -64,7 +64,7 @@ The list the user confirmed on 2026-12-24. On 2026-12-25, packages 3–6 were mo
 | – | **Spray, foam and bubbles**, requested in between | done, see [Spray, foam and bubbles](#spray-foam-and-bubbles) |
 | 2 | **Setting up scenes**: previews in the editor of what a scene will look like, and hints about settings that do not fit | open |
 | 3 | **Contact direction** from the start of the substep: walls that end at the ground, thin walls, gas through cloth | done, see [Work package 3](#work-package-3-contact-direction) |
-| 4 | **Minimum iterations** as soon as a solver holds fluid | open |
+| 4 | **Minimum iterations** as soon as a solver holds fluid | done differently: the cause is fixed, see [Work package 4](#work-package-4-fluids-at-the-default-settings) |
 | 5 | **Pile and buoyancy**: rest overlap | open |
 | 6 | **Ball drop**: is the jet physical? | open |
 | 7 | **Smoke and cloth, B6**: the smoke hardly pushes the cloth | open |
@@ -87,9 +87,6 @@ not block the next one. Details are in the phase sections, and the bounds of fai
   (5 runs each, one each with a particle outside) and at a time step of 0.02 s (3 of 6 runs, against 2 of 6 at
   1/240 s). Open whether the jet is physical (a Worthington jet) or an
   artefact of the solver.
-- **Dam break at 0.02 s with 3 substeps (phase 6)** fails now and then: `DamBreak_ThrowsNoParticles` finds a single
-  particle outside its bounds in 12 of 80 runs. Before the neighbour loops ran in grid order it was 15 of 80, so work
-  package 1 did not cause it. With the contact directions of work package 3 it is 3 of 40.
 - **Smoke and cloth, B6 (phase 8)** fails: the plume pushes the hanging cloth away by 0.7–0.8 cm, against the 2 cm
   required. At a time step of 0.02 s it is 0.1–0.2 cm.
   - The jet's momentum flux at the nozzle is about 0.03 N, a quarter of the cloth's weight (0.12 N).
@@ -102,18 +99,12 @@ not block the next one. Details are in the phase sections, and the bounds of fai
   particles are predicted to be at its end. Two solid particles that are then more than 2.5 r apart, for example sand
   that is predicted to be far behind a cloth, are not in the list, and no contact direction helps. With fluid and gas the
   radius is 4.5 r. Possible fix: list pairs by their way through the step.
-- **Fluids blow apart with 1 iteration per substep** (follow-up after phase 8), at any substep count tried: the bath of
-  scene 07 reached 34 m/s with 10 × 1 at 0.02 s and 41 m/s with 8 × 1 at 1/60 s. Since the default settings have 1
-  iteration, a fluid added to a new solver explodes until the iterations are raised. Possible fixes: a warning, or a
-  minimum number of iterations as soon as a solver holds fluid.
+- **Deep water needs many iterations** (work package 4). Pressure travels about one kernel radius per iteration, so 46
+  layers collapse under their weight at 3 × 4 and 10 × 1 (0.02 s) and hold at 20 × 2. Possible fix: start the density
+  constraint from the last substep's λ.
 - **No interpolation between steps** (follow-up after phase 8). At 50 steps per second on a 60 Hz display about every
   sixth frame repeats the last one, which can look like a slight judder. Possible fix: draw positions interpolated
   between the last two steps, at the price of one step of latency.
-- **3 density iterations at 2 steps per frame are unstable in deep water** (follow-up after phase 7).
-  - A column 0.45 m high (22 layers of r = 1 cm) blew up at its bottom after 0.1 s, with either neighbour search
-    and also with a fluid relaxation of up to 0.3.
-  - PBF runs Fig. 1 with 3 iterations; here it takes 4.
-  - Candidates: the Spiky kernel in the density (PBF uses Poly6 there), the boundary density of the ground.
 - **Balloons under over-pressure spin themselves up** (phase 4), from the fixed colour order of the Gauss-Seidel
   sweep. The sample uses pressure 1, and `FloatingBalloon_DoesNotSpinItselfUp(1.2)` is ignored.
 - **Iterations above 1 stiffen soft bodies** (phase 5): the compliant goal update is applied in every iteration
@@ -1656,6 +1647,42 @@ of a substep did not stop anything fast, and gas passed cloth.
 2.6–2.8 instead of 2.6–2.7 ms.
 
 **Full suite:** 193 of 197 pass, 1 is skipped, and the same 3 as before fail.
+
+### Work package 4: fluids at the default settings
+
+The plan was a minimum number of iterations as soon as a solver holds fluid. Measuring showed that it would not have
+helped: at the default 10 substeps, a dam break of particles of 1 cm flew apart with 1, 2, 3 and 4 iterations (up to 24,
+10, 17 and 13 m/s), and at 20 substeps it was worse (up to 68 m/s).
+
+**Cause:** compression that was left over from the substep before was removed completely in the next one. The way dx that
+takes becomes the velocity dx / dt, so shorter substeps throw harder. With few iterations much compression is left over,
+and with one iteration even water at rest boiled. Contacts have had a bound for this from the start
+(`maxDepenetrationSpeed`), the density constraint had none.
+
+**Fix** (`AllowedCompression` in `Fluids.compute`): of the compression C at the start of a substep, C e^(-dt / T) - R dt
+may be left at its end. T is `SolverSettings.fluidExpansionTime`, 0.02 s; 0 gives the old behaviour. R is fixed at 5 / s.
+- With T alone, water settled 4–7 % too low.
+- With R alone, water stayed level, but below some rate, which depends on the depth, it collapsed to half its height.
+
+| 23 layers, r = 1 cm, 0.02 s | before | after |
+|---|---|---|
+| At rest, 10 × 1: fastest particle | 17–30 m/s | 0.7 m/s, water level 99 % |
+| Dam break 10 × 1 | 24 m/s, 130 of 3168 outside | 4.9 m/s, none outside |
+| Dam break 3 × 4, runs outside the bounds of `DamBreak_ThrowsNoParticles` | 12 of 80 | 0 of 80 |
+| Dam break with PBF's 3 iterations at 1/120 s | blew up | 3 of 3 runs within the bounds |
+
+**Tests:** `WaterAtRest_StaysCalm` at 10 × 1 and 3 × 4 (its bounds were chosen after trying out the settings), and
+`DamBreak_ThrowsNoParticles` with the default settings, within its old bounds. 20 × 1 was tried in it too and left out: the
+99.9th percentile of the speeds was 4.21 m/s against a bound of 4.20. Single runs with 10 × 4 and 20 × 2 or 4 are also up
+to 0.1 m/s above it, or throw a drop a little too high. These are splashes, not explosions.
+
+**Cost:** water at 3 × 4 takes 2.9 instead of 2.75 ms for 16 384 particles. The start density is only computed where the
+fluid is compressed by more than R dt; computed everywhere, it cost 20 %.
+
+**No effect on the two open fluid tests**, over 8 runs each with and without the change: the jet of the ball drop is as high
+as before (3.4–4.4 m), and the heavy ball reached the bottom in 4 runs instead of 2.
+
+**Full suite:** 196 of 200 pass, 1 is skipped, 3 fail: pile, buoyancy, and smoke and cloth (B6).
 
 ### Spray, foam and bubbles
 

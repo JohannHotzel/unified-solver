@@ -94,6 +94,7 @@ namespace UnifiedSolver
         readonly GraphicsBuffer fluidLambdas;   // float: lambda of the density constraint
         readonly GraphicsBuffer fluidNormals;   // float4: surface normal of Akinci et al. 2013
         readonly GraphicsBuffer fluidVorticity; // float4: vorticity, w its length
+        readonly GraphicsBuffer fluidAllowed;   // float: compression of a fluid particle that may outlast the substep
         readonly GraphicsBuffer fluidBoundary;  // float4: density of the shapes at a fluid particle and its gradient
         int densityCount;                       // particles with a density from the last step
 
@@ -207,6 +208,7 @@ namespace UnifiedSolver
             fluidLambdas = CreateBuffer(capacity, sizeof(float), "FluidLambdas");
             fluidNormals = CreateBuffer(capacity, 16, "FluidNormals");
             fluidVorticity = CreateBuffer(capacity, 16, "FluidVorticity");
+            fluidAllowed = CreateBuffer(capacity, sizeof(float), "FluidAllowed");
             fluidBoundary = CreateBuffer(capacity, 16, "FluidBoundary");
             gasStates = CreateBuffer(capacity, 16, "GasStates");
             gasSmoke = CreateBuffer(capacity, sizeof(uint), "GasSmoke");
@@ -1078,6 +1080,7 @@ namespace UnifiedSolver
             fluidLambdas.Release();
             fluidNormals.Release();
             fluidVorticity.Release();
+            fluidAllowed.Release();
             fluidBoundary.Release();
             gasStates.Release();
             gasSmoke.Release();
@@ -1284,6 +1287,8 @@ namespace UnifiedSolver
             cmd.SetComputeBufferParam(f, kernel, ShaderIds.GasStates, gasStates);
             if (kernel == fluidLambdasKernel)
             {
+                cmd.SetComputeBufferParam(f, kernel, ShaderIds.FluidAllowed, fluidAllowed);
+                cmd.SetComputeBufferParam(f, kernel, ShaderIds.SortedPrevPositions, sortedPrevPositions);
                 // The shapes count in the density (ShapesDensity in Fluids.compute).
                 cmd.SetComputeBufferParam(f, kernel, ShaderIds.Colliders, colliders.ColliderBuffer);
                 cmd.SetComputeBufferParam(f, kernel, ShaderIds.SdfInfos, colliders.SdfInfoBuffer);
@@ -1355,6 +1360,10 @@ namespace UnifiedSolver
             cmd.SetComputeFloatParam(f, ShaderIds.InvRestDensity, (float)(1.0 / fluidRestDensity));
             cmd.SetComputeFloatParam(f, ShaderIds.SolidWeight, settings.solidPressure);
             cmd.SetComputeFloatParam(f, ShaderIds.Regularization, (float)(settings.fluidRelaxation * fluidGradientSum));
+            cmd.SetComputeFloatParam(f, ShaderIds.CompressionDecay, settings.fluidExpansionTime > 0f
+                ? Mathf.Exp(-substepDt / settings.fluidExpansionTime)
+                : 0f);
+            cmd.SetComputeFloatParam(f, ShaderIds.CompressionStep, FluidExpansionRate * substepDt);
             cmd.SetComputeFloatParam(f, ShaderIds.ArtificialPressureScale,
                 (float)(settings.artificialPressure / fluidGradientSum));
             cmd.SetComputeFloatParam(f, ShaderIds.InvArtificialPressureW,
@@ -1646,11 +1655,12 @@ namespace UnifiedSolver
                         (substepInFrame + 1) / substepsInFrame);
                     if (fluids)
                     {
+                        cmd.SetComputeFloatParam(fluidKernels, ShaderIds.ColliderT0, substepInFrame / substepsInFrame);
                         cmd.SetComputeFloatParam(fluidKernels, ShaderIds.ColliderT1,
                             (substepInFrame + 1) / substepsInFrame);
                     }
 
-                    if (contacts)
+                    if (contacts || fluids)
                         grid.RecordGather(cmd, prevPositions, sortedPrevPositions);
                     if (substep == 0 && (contacts || advectDiffuse || foams))
                         grid.RecordGather(cmd, stepStart, sortedStepStart);
@@ -1670,6 +1680,7 @@ namespace UnifiedSolver
                         if (fluids)
                         {
                             grid.RecordGather(cmd, positions, grid.SortedPositions);
+                            cmd.SetComputeIntParam(fluidKernels, ShaderIds.FirstIteration, iteration == 0 ? 1 : 0);
                             cmd.DispatchCompute(fluidKernels, fluidLambdasKernel, particleGroups, 1, 1);
                             cmd.DispatchCompute(fluidKernels, fluidDeltasKernel, particleGroups, 1, 1);
                         }
@@ -1838,6 +1849,11 @@ namespace UnifiedSolver
         // Particles of one group whose rest positions are closer than this times 2r never collide. Slightly above 1
         // so that mesh neighbours spaced exactly 2r apart are filtered despite rounding.
         const float RestFilterFactor = 1.1f;
+
+        // Compression of the fluid that may expand at once, per second (AllowedCompression in Fluids.compute): 3 % per
+        // substep at 3 substeps of a 0.02 s step, 1 % at 10. Slower, deep water sagged; faster, water at rest did not calm
+        // down with one iteration.
+        const float FluidExpansionRate = 5f;
 
         // |dq| of the artificial pressure in kernel radii (PBF Eq. 13 suggests 0.1 h to 0.3 h).
         const double ArtificialPressureDistance = 0.2;

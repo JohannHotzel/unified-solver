@@ -34,6 +34,7 @@ namespace UnifiedSolver
         public const float MaxArtificialPressure = 1f;
         public const float MaxSolidPressure = 4f;
         public const float MaxFluidRelaxation = 10f;
+        public const float MaxFluidExpansionTime = 1f;
         public const float MaxGasBuoyancy = 10f;
         public const float MaxGasCooling = 100f;
         public const float MaxGasDrag = 1000f;
@@ -60,8 +61,8 @@ namespace UnifiedSolver
         [Range(1, MaxSubsteps)]
         public int substeps = 10;
 
-        [Tooltip("Constraint iterations per substep. 1 is the Small Steps default. Fluids and gases need several: " +
-            "with 1 they blow apart at any substep count, 3 substeps of 4 iterations hold at 0.02 s.")]
+        [Tooltip("Constraint iterations per substep. 1 is the Small Steps default. Fluids need substeps × iterations of " +
+            "at least about 6 at 0.02 s, deep ones more: 3 × 2 and 10 × 1 hold water of 20 layers, 20 × 2 of 45.")]
         [Range(1, MaxIterations)]
         public int iterations = 1;
 
@@ -170,6 +171,12 @@ namespace UnifiedSolver
         [Range(0f, MaxFluidRelaxation)]
         public float fluidRelaxation = 0.01f;
 
+        [Tooltip("Time in seconds over which strongly compressed fluid expands again. At 0 it expands at once, and " +
+            "the shorter the substeps, the harder that throws particles away. Longer times leave deep fluid a little " +
+            "more compressed.")]
+        [Range(0f, MaxFluidExpansionTime)]
+        public float fluidExpansionTime = 0.02f;
+
         [Header("Gases")]
         [Tooltip("Upward acceleration of hot gas in units of gravity (Flex §7.2.1 reduces the gravity of gas " +
             "particles by a parameter α). A gas particle at temperature T feels −b·T times gravity: cold gas floats " +
@@ -254,6 +261,7 @@ namespace UnifiedSolver
             artificialPressure = Clamp(artificialPressure, 0f, MaxArtificialPressure, 0f);
             solidPressure = Clamp(solidPressure, 0f, MaxSolidPressure, 1f);
             fluidRelaxation = Clamp(fluidRelaxation, 0f, MaxFluidRelaxation, 0.01f);
+            fluidExpansionTime = Clamp(fluidExpansionTime, 0f, MaxFluidExpansionTime, 0.02f);
             gasBuoyancy = Clamp(gasBuoyancy, -MaxGasBuoyancy, MaxGasBuoyancy, 0.5f);
             gasCooling = Clamp(gasCooling, 0f, MaxGasCooling, 0f);
             gasDrag = Clamp(gasDrag, 0f, MaxGasDrag, 50f);
