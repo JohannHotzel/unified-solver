@@ -122,7 +122,10 @@ namespace UnifiedSolver.Rendering
             // The buffer is shared: the finest resolution any renderer asks for applies.
             float scale = 0f;
             foreach (SmokeRenderSource s in sources)
-                scale = Mathf.Max(scale, Mathf.Clamp(s.settings.resolutionScale, 0.25f, 1f));
+            {
+                scale = Mathf.Max(scale, Mathf.Min(Mathf.Clamp(s.settings.resolutionScale, 0.25f, 1f),
+                    (float)Mathf.Max(s.settings.maxLines, 64) / colorDesc.height));
+            }
             int bufferWidth = Mathf.Max(1, Mathf.RoundToInt(colorDesc.width * scale));
             int bufferHeight = Mathf.Max(1, Mathf.RoundToInt(colorDesc.height * scale));
             var camera = new FluidSurfaceCamera

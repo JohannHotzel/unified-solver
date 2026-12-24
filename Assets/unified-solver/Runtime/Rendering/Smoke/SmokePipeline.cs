@@ -25,6 +25,11 @@ namespace UnifiedSolver.Rendering
     {
         public const int MaxRenderers = 8;
 
+        // Passes of SmokeSprites.shader.
+        const int SceneDepthPass = 0;
+        const int SpritePass = 1;
+        const int CompositePass = 2;
+
         /// <summary>Pairs sorted in shared memory by one group, SORT_BLOCK in Smoke.compute.</summary>
         public const int SortBlock = 512;
 
@@ -62,6 +67,7 @@ namespace UnifiedSolver.Rendering
             public static readonly int SmokeZBufferParams = Shader.PropertyToID("_SmokeZBufferParams");
             public static readonly int SmokeDepthScale = Shader.PropertyToID("_SmokeDepthScale");
             public static readonly int SmokeSceneDepth = Shader.PropertyToID("_SmokeSceneDepth");
+            public static readonly int SmokeEyeDepth = Shader.PropertyToID("_SmokeEyeDepth");
             public static readonly int SmokeAccumulation = Shader.PropertyToID("_SmokeAccumulation");
             public static readonly int SmokeTargetSize = Shader.PropertyToID("_SmokeTargetSize");
         }
@@ -132,6 +138,7 @@ namespace UnifiedSolver.Rendering
         readonly Buffers[] buffers = new Buffers[MaxRenderers];
         readonly MaterialPropertyBlock[] properties = new MaterialPropertyBlock[MaxRenderers];
         readonly MaterialPropertyBlock compositeProperties = new();
+        readonly MaterialPropertyBlock depthProperties = new();
 
         public SmokePipeline()
         {
@@ -202,16 +209,19 @@ namespace UnifiedSolver.Rendering
             int count = Mathf.Min(sources.Count, MaxRenderers);
             for (int i = 0; i < count; i++)
                 RecordLight(cmd, camera, sources[i], i);
+            RecordSceneDepth(cmd, camera, sceneDepth, bufferWidth, bufferHeight);
             cmd.SetRenderTarget(accumulation);
             cmd.ClearRenderTarget(false, true, Color.clear);
             for (int i = 0; i < count; i++)
-                RecordDraw(cmd, camera, sceneDepth, bufferWidth, bufferHeight, sources[i], i);
+                RecordDraw(cmd, camera, sources[i], i);
+            cmd.ReleaseTemporaryRT(Ids.SmokeEyeDepth);
 
             cmd.SetGlobalTexture(Ids.SmokeAccumulation, accumulation);
             compositeProperties.SetVector(Ids.SmokeTargetSize,
                 new Vector4(camera.width, camera.height, 1f / camera.width, 1f / camera.height));
             cmd.SetRenderTarget(color);
-            cmd.DrawProcedural(Matrix4x4.identity, material, 1, MeshTopology.Triangles, 3, 1, compositeProperties);
+            cmd.DrawProcedural(Matrix4x4.identity, material, CompositePass, MeshTopology.Triangles, 3, 1,
+                compositeProperties);
         }
 
         /// <summary>
@@ -293,13 +303,28 @@ namespace UnifiedSolver.Rendering
             }
         }
 
+        // The eye depth of the scene per pixel of the smoke buffer, read by every sprite over that pixel.
+        void RecordSceneDepth(CommandBuffer cmd, in FluidSurfaceCamera camera, RenderTargetIdentifier sceneDepth,
+            int bufferWidth, int bufferHeight)
+        {
+            MaterialPropertyBlock p = depthProperties;
+            p.SetVector(Ids.SmokeCamera, new Vector4(camera.near, camera.far, camera.orthographic ? 1f : 0f, 0f));
+            p.SetVector(Ids.SmokeZBufferParams, FluidSurfacePipeline.ZBufferParams(camera.near, camera.far));
+            p.SetVector(Ids.SmokeDepthScale, new Vector4((float)camera.width / bufferWidth,
+                (float)camera.height / bufferHeight, camera.width - 1, camera.height - 1));
+            cmd.SetGlobalTexture(Ids.SmokeSceneDepth, sceneDepth);
+            cmd.GetTemporaryRT(Ids.SmokeEyeDepth, bufferWidth, bufferHeight, 0, FilterMode.Point,
+                RenderTextureFormat.RFloat);
+            cmd.SetRenderTarget(Ids.SmokeEyeDepth);
+            cmd.DrawProcedural(Matrix4x4.identity, material, SceneDepthPass, MeshTopology.Triangles, 3, 1, p);
+            cmd.SetGlobalTexture(Ids.SmokeEyeDepth, Ids.SmokeEyeDepth);
+        }
+
         /// <summary>
         /// Draws the sprites of renderer <paramref name="index"/> in the order of its last <see cref="RecordLight"/>
-        /// into the bound render target of <paramref name="bufferWidth"/> × <paramref name="bufferHeight"/> pixels;
-        /// they fade where they meet <paramref name="sceneDepth"/>.
+        /// into the bound render target; they fade where they meet the scene (<see cref="RecordSceneDepth"/>).
         /// </summary>
-        public void RecordDraw(CommandBuffer cmd, in FluidSurfaceCamera camera, RenderTargetIdentifier sceneDepth,
-            int bufferWidth, int bufferHeight, in SmokeRenderSource source, int index)
+        void RecordDraw(CommandBuffer cmd, in FluidSurfaceCamera camera, in SmokeRenderSource source, int index)
         {
             Buffers b = buffers[index];
             if (b.sortPairs == null)
@@ -320,12 +345,7 @@ namespace UnifiedSolver.Rendering
                 ? (Vector4)camera.lightColor
                 : Vector4.zero);
             p.SetVector(Ids.SmokeAmbient, 0.5f * (camera.ambientSky + camera.ambientGround));
-            p.SetVector(Ids.SmokeCamera, new Vector4(camera.near, camera.far, camera.orthographic ? 1f : 0f, 0f));
-            p.SetVector(Ids.SmokeZBufferParams, FluidSurfacePipeline.ZBufferParams(camera.near, camera.far));
-            p.SetVector(Ids.SmokeDepthScale, new Vector4((float)camera.width / bufferWidth,
-                (float)camera.height / bufferHeight, camera.width - 1, camera.height - 1));
-            cmd.SetGlobalTexture(Ids.SmokeSceneDepth, sceneDepth);
-            cmd.DrawProcedural(Matrix4x4.identity, material, 0, MeshTopology.Triangles, 6, b.sortCount, p);
+            cmd.DrawProcedural(Matrix4x4.identity, material, SpritePass, MeshTopology.Triangles, 6, b.sortCount, p);
         }
 
         public void Dispose()

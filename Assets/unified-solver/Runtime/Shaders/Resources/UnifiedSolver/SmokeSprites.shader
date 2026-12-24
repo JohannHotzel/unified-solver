@@ -3,14 +3,66 @@
 // over the particle's lifetime, "to visually approximate diffusion of smoke density". Where it meets the scene it
 // fades out over a soft distance (soft particles), so smoke cut by an object shows no hard line; behind the scene it
 // is gone, which is its depth test. Drawn by UnifiedSolver.Rendering.SmokePipeline with DrawProcedural, one quad of
-// 6 vertices per entry of the sorted list, into a buffer of half floats that the second pass lays over the camera
+// 6 vertices per entry of the sorted list, into a buffer of half floats that the last pass lays over the camera
 // target: blended straight into a camera target of 11-11-10 bit floats, the many faint layers at the edges of the
 // smoke lost their blue (5 bits of mantissa) before their red and green, which tinted the edges yellow.
+//
+// Hundreds of sprites cover a pixel of dense smoke, so their fragment shader is kept short: the scene's eye depth comes
+// from a texture of the buffer's size that the first pass (SmokeSceneDepth) computes once, and it calculates in half
+// precision.
 Shader "Hidden/UnifiedSolver/SmokeSprites"
 {
     SubShader
     {
         Tags { "RenderPipeline" = "UniversalPipeline" }
+
+        Pass
+        {
+            Name "SmokeSceneDepth"
+            Cull Off
+            ZWrite Off
+            ZTest Always
+
+            HLSLPROGRAM
+            #pragma target 4.5
+            #pragma vertex Vertex
+            #pragma fragment Fragment
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+
+            float4 _SmokeCamera;         // near, far, 1 if orthographic, unused
+            float4 _SmokeZBufferParams;  // as URP's _ZBufferParams
+            float4 _SmokeDepthScale;     // scene depth texels per buffer pixel (xy), last texel (zw)
+            Texture2D<float> _SmokeSceneDepth;
+
+            // Eye depth from a value of the camera's depth buffer.
+            float EyeDepthFromDevice(float rawDepth)
+            {
+                if (_SmokeCamera.z > 0.5)
+                {
+#if UNITY_REVERSED_Z
+                    rawDepth = 1.0 - rawDepth;
+#endif
+                    return lerp(_SmokeCamera.x, _SmokeCamera.y, rawDepth);
+                }
+                return 1.0 / (_SmokeZBufferParams.z * rawDepth + _SmokeZBufferParams.w);
+            }
+
+            // A triangle over the whole target.
+            float4 Vertex(uint vertexId : SV_VertexID) : SV_POSITION
+            {
+                float2 corner = float2((vertexId << 1) & 2, vertexId & 2);
+                return float4(corner * 2.0 - 1.0, 0.5, 1.0);
+            }
+
+            // The scene depth texel under this pixel: the buffer covers the camera's view in the same orientation, maybe
+            // at a lower resolution.
+            float Fragment(float4 positionCS : SV_POSITION) : SV_Target
+            {
+                int2 texel = min(int2(positionCS.xy * _SmokeDepthScale.xy), int2(_SmokeDepthScale.zw));
+                return EyeDepthFromDevice(_SmokeSceneDepth.Load(int3(texel, 0)));
+            }
+            ENDHLSL
+        }
 
         Pass
         {
@@ -49,10 +101,7 @@ Shader "Hidden/UnifiedSolver/SmokeSprites"
             float4 _SmokeColor;          // albedo, linear
             float4 _SmokeLightColor;     // main light, linear
             float4 _SmokeAmbient;        // linear
-            float4 _SmokeCamera;         // near, far, 1 if orthographic, unused
-            float4 _SmokeZBufferParams;  // as URP's _ZBufferParams
-            float4 _SmokeDepthScale;     // scene depth texels per buffer pixel (xy), last texel (zw)
-            Texture2D<float> _SmokeSceneDepth;
+            Texture2D<float> _SmokeEyeDepth;  // of the scene, per pixel of the buffer (first pass)
 
             // Corner 0..3 of the quad of vertex 0..5 (two triangles).
             static const uint QuadCorners[6] = { 0, 1, 2, 2, 1, 3 };
@@ -60,23 +109,10 @@ Shader "Hidden/UnifiedSolver/SmokeSprites"
             struct Varyings
             {
                 float4 positionCS : SV_POSITION;
-                float2 corner : TEXCOORD0;   // -1..1 across the sprite
-                float4 color : TEXCOORD1;    // lit colour, opacity
-                float eyeDepth : TEXCOORD2;
+                half2 corner : TEXCOORD0;                  // -1..1 across the sprite
+                nointerpolation half4 color : TEXCOORD1;   // lit colour, opacity
+                nointerpolation float eyeDepth : TEXCOORD2;
             };
-
-            // Eye depth from a value of the camera's depth buffer.
-            float EyeDepthFromDevice(float rawDepth)
-            {
-                if (_SmokeCamera.z > 0.5)
-                {
-#if UNITY_REVERSED_Z
-                    rawDepth = 1.0 - rawDepth;
-#endif
-                    return lerp(_SmokeCamera.x, _SmokeCamera.y, rawDepth);
-                }
-                return 1.0 / (_SmokeZBufferParams.z * rawDepth + _SmokeZBufferParams.w);
-            }
 
             Varyings Vertex(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
             {
@@ -105,17 +141,14 @@ Shader "Hidden/UnifiedSolver/SmokeSprites"
                 return o;
             }
 
-            float4 Fragment(Varyings i) : SV_Target
+            half4 Fragment(Varyings i) : SV_Target
             {
-                float falloff = saturate(1.0 - dot(i.corner, i.corner));
+                half falloff = saturate(1.0h - dot(i.corner, i.corner));
                 falloff *= falloff;
-                // The scene depth texel under this pixel: the buffer covers the camera's view in the same orientation,
-                // maybe at a lower resolution.
-                int2 texel = min(int2(i.positionCS.xy * _SmokeDepthScale.xy), int2(_SmokeDepthScale.zw));
-                float scene = EyeDepthFromDevice(_SmokeSceneDepth.Load(int3(texel, 0)));
-                float fade = saturate((scene - i.eyeDepth) / _SmokeSprite.w);
-                float alpha = i.color.a * falloff * fade;
-                return float4(i.color.rgb * alpha, alpha);
+                float scene = _SmokeEyeDepth.Load(int3(i.positionCS.xy, 0));
+                half fade = saturate((scene - i.eyeDepth) / _SmokeSprite.w);
+                half alpha = i.color.a * falloff * fade;
+                return half4(i.color.rgb * alpha, alpha);
             }
             ENDHLSL
         }

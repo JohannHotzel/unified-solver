@@ -48,5 +48,10 @@ namespace UnifiedSolver.Rendering
             "softens by a pixel. Renderers seen by the same camera share the buffer at the finest of their scales.")]
         [Range(0.25f, 1f)]
         public float resolutionScale = 0.5f;
+
+        [Tooltip("Most lines of that buffer. On large screens a finer buffer costs a lot and shows no more detail, " +
+            "because the sprites are soft and many pixels wide.")]
+        [Min(64)]
+        public int maxLines = 540;
     }
 }
