@@ -93,6 +93,7 @@ namespace UnifiedSolver
         public static readonly int Colliders = Shader.PropertyToID("_Colliders");
         public static readonly int ColliderCount = Shader.PropertyToID("_ColliderCount");
         public static readonly int ColliderT0 = Shader.PropertyToID("_ColliderT0");
+        public static readonly int ColliderStepStart = Shader.PropertyToID("_ColliderStepStart");
         public static readonly int ColliderT1 = Shader.PropertyToID("_ColliderT1");
         public static readonly int SdfInfos = Shader.PropertyToID("_SdfInfos");
         public static readonly int SdfValues = Shader.PropertyToID("_SdfValues");

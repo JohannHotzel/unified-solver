@@ -738,7 +738,7 @@ void AdvectDiffuse(uint3 id : SV_DispatchThreadID)
     p.position += p.velocity * _DiffuseDt;
 
     p.position = KeepOutOfSolids(start, p.position, solids, solidCount, _DiffuseSolidDistance);
-    p.position = KeepOutOfShapes(p.position);
+    p.position = KeepOutOfShapes(start, _ColliderStepStart, p.position);
     p.age += _DiffuseDt;
     _DiffuseParticles[id.x] = p;
 }

@@ -13,7 +13,8 @@ float _InvCellSize;
 
 StructuredBuffer<GpuCollider> _Colliders;
 uint _ColliderCount;
-float _ColliderT1;              // fraction of the frame at the end of the substep (Colliders.compute)
+float _ColliderStepStart;       // fraction of the frame at the start of the step
+float _ColliderT1;              // and at the end of the substep (Colliders.compute)
 float4 _GroundPlane;            // xyz normal, w offset
 uint _GroundEnabled;
 float _DiffuseShapeDistance;    // distance kept from shapes and the ground
@@ -43,8 +44,9 @@ uint DistinctBuckets(int3 cell)
     return mask;
 }
 
-// Moves x out of the shapes and the ground to the distance _DiffuseShapeDistance from them.
-float3 KeepOutOfShapes(float3 x)
+// Moves x out of the shapes and the ground to the distance _DiffuseShapeDistance from them. The particle was at start
+// at the fraction startTime of the frame, and leaves a shape on the side it came from.
+float3 KeepOutOfShapes(float3 start, float startTime, float3 x)
 {
     if (_GroundEnabled != 0)
     {
@@ -57,13 +59,15 @@ float3 KeepOutOfShapes(float3 x)
         GpuCollider c = _Colliders[k];
         float3 position;
         float4 rotation;
+        ColliderPose(c, startTime, position, rotation);
+        float3 localStart = InverseRotateVector(rotation, start - position);
         ColliderPose(c, _ColliderT1, position, rotation);
         float3 local = InverseRotateVector(rotation, x - position);
-        float reach = c.size.w + _DiffuseShapeDistance;
+        float reach = c.size.w + _DiffuseShapeDistance + length(local - localStart);
         if (c.size.w >= 0.0 && dot(local, local) > reach * reach)
             continue;
         float3 localNormal;
-        float phi = ShapeDistance(c, local, localNormal);
+        float phi = SweptShapeDistance(c, localStart, local, localNormal);
         if (phi < _DiffuseShapeDistance)
             x += (_DiffuseShapeDistance - phi) * RotateVector(rotation, localNormal);
     }

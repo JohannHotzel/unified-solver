@@ -148,7 +148,7 @@ void SpawnFoam(uint3 id : SV_DispatchThreadID)
         float angle = 6.2831853 * Random(random);
         float3 offset = distance * (cos(angle) * side + sin(angle) * up);
         FoamParticle p;
-        p.position = KeepOutOfShapes(x + offset - (Random(random) * _StepDt) * v);
+        p.position = KeepOutOfShapes(x, _ColliderT1, x + offset - (Random(random) * _StepDt) * v);
         p.velocity = v;
         p.timeLeft = lerp(_FoamLifetime.x, _FoamLifetime.y, Random(random));
         p.depth = 0.0;
@@ -230,7 +230,8 @@ void MoveFoam(uint3 id : SV_DispatchThreadID)
     }
 
     float3 free = p.position + _StepDt * p.velocity;
-    float3 kept = KeepOutOfShapes(KeepOutOfSolids(p.position, free, solids, solidCount, solidDistance));
+    float3 kept = KeepOutOfSolids(p.position, free, solids, solidCount, solidDistance);
+    kept = KeepOutOfShapes(p.position, _ColliderStepStart, kept);
     float3 correction = kept - free;
     float correctionLength = length(correction);
     if (correctionLength > 0.0)

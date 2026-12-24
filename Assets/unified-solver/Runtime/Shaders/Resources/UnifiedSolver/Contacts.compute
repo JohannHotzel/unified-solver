@@ -70,11 +70,29 @@ void ParticleField(uint i, out float3 gradient, out float depth)
     }
 }
 
-// Contact between particle i and its neighbour j at distance dist < 2r: returns the direction n in which i is
-// pushed and the constraint value c (negative when violated). Both particles of a pair evaluate the same contact,
-// so they must reach the same n (with opposite signs) and c.
+// Where a pair first touches on its way through the substep: d0 and d are x_i - x_j at the start of the substep and
+// now, with a straight line between. Returns whether the two came within contactDistance of each other, and if so
+// through touch their offset at that moment, or d0 if they overlapped from the start.
+bool FirstTouch(float3 d0, float3 d, float contactDistance, out float3 touch)
+{
+    float3 path = d - d0;
+    float a = dot(path, path);
+    float b = dot(d0, path);
+    float outside = dot(d0, d0) - contactDistance * contactDistance;
+    float discriminant = b * b - a * outside;
+    bool touches = outside < 0.0 || (b < 0.0 && discriminant > 0.0 && b + a > -sqrt(max(discriminant, 0.0)));
+    float t = outside >= 0.0 && touches ? saturate((-b - sqrt(discriminant)) / a) : 0.0;
+    touch = d0 + t * path;
+    return touches;
+}
+
+// Contact between particle i and its neighbour j that touched in this substep, at offset touch (FirstTouch): returns
+// the direction n in which i is pushed and the constraint value c (negative when violated). Both particles of a pair
+// evaluate the same contact, so they must reach the same n (with opposite signs) and c.
 //
-// Plain spheres: n along x_i - x_j, c = |x_i - x_j| - 2r with the overlap allowance of Small Steps Eq. 10.
+// Plain spheres: n along x_i - x_j where they first touched, and c the distance along n less 2r, with the overlap
+// allowance of Small Steps Eq. 10. This is a contact plane that stays put during the substep, as Flex's do. With n
+// from the current positions, gas that flew past the middle of a cloth's particles was pushed on through it.
 //
 // Bodies (Flex §5.1): the particle nearer to its body's surface, a, provides the normal (Eq. 17): its partner b is
 // pushed out of a's body along a's gradient. Ties go to the lower index, so both sides agree.
@@ -91,12 +109,12 @@ void ParticleField(uint i, out float3 gradient, out float depth)
 // A zero gradient marks the medial axis, whose direction is unknown; such pairs fall back to plain spheres.
 void ContactNormal(float3 xi, float3 xni, float3 gradientI, float depthI, uint i,
     float3 xj, float3 xnj, float3 gradientJ, float depthJ, uint j,
-    float dist, float contactDistance, out float3 n, out float c)
+    float3 touch, float contactDistance, out float3 n, out float c)
 {
-    n = (xi - xj) / dist;
+    n = normalize(touch);
     float initialOverlap = max(contactDistance - length(xni - xnj), 0.0);
     float allowedOverlap = max(initialOverlap - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
-    c = dist - contactDistance + allowedOverlap;
+    c = dot(xi - xj, n) - contactDistance + allowedOverlap;
 
     bool iProvides = depthI < depthJ || (depthI == depthJ && i < j);
     float depth = iProvides ? depthI : depthJ;
@@ -126,29 +144,28 @@ uint ContactNeighborCount(uint i, bool fluidI)
     return fluidI ? counts.y : min(counts.x, MAX_NEIGHBORS);
 }
 
-// Active contact of particle i (position xi, field gradientI / depthI) with its neighbour j: the pair overlaps and its
-// constraint is violated. Returns the normal and constraint value through n and c.
+// Active contact of particle i (position xi, field gradientI / depthI) with its neighbour j: the pair touched in this
+// substep and its constraint is violated. Returns the normal and constraint value through n and c.
 bool ActiveContact(uint i, float3 xi, float3 xni, float3 gradientI, float depthI, uint j, out float3 xj,
     out float3 xnj, out float3 n, out float c)
 {
     // No early return: Metal then warns of uninitialised outputs.
     float contactDistance = 2.0 * _ParticleRadius;
     xj = _SortedPositions[j].xyz;
-    xnj = xj;
+    xnj = _SortedPrevPositions[j].xyz;
     n = 0.0;
     c = 0.0;
-    float dist = length(xi - xj);
-    bool overlaps = dist < contactDistance && dist >= 1e-9;
-    if (overlaps)
+    float3 touch;
+    bool touches = FirstTouch(xni - xnj, xi - xj, contactDistance, touch) && dot(touch, touch) >= 1e-18;
+    if (touches)
     {
         // Non-penetration C = |x_ij| - 2r >= 0 (Flex Eq. 22), with normals from the distance fields of bodies.
-        xnj = _SortedPrevPositions[j].xyz;
         float3 gradientJ;
         float depthJ;
         ParticleField(j, gradientJ, depthJ);
-        ContactNormal(xi, xni, gradientI, depthI, i, xj, xnj, gradientJ, depthJ, j, dist, contactDistance, n, c);
+        ContactNormal(xi, xni, gradientI, depthI, i, xj, xnj, gradientJ, depthJ, j, touch, contactDistance, n, c);
     }
-    return overlaps && c < 0.0;
+    return touches && c < 0.0;
 }
 
 // Number of active contacts of every particle, kinematic ones included, as the partners' weights need it.

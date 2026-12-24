@@ -148,4 +148,52 @@ float ShapeDistance(GpuCollider c, float3 p, out float3 normal)
     return distance;
 }
 
+// The same for a point that moved from `from` to `to`, both in the shape's local frame at their time. If it went into
+// the shape on the way, the distance is that from the plane it came in through. The nearest face would be the wrong
+// one once the point is deep enough inside: a wall that ends at the ground would push it down and out below, and one
+// thinner than the way of a substep would let it out at the back. A point that started inside keeps the direction of
+// its start.
+//
+// Distances grow at most as fast as the way, so only a point with start + end distance <= way can have been inside.
+// The entry is found by steps that cannot pass it: to the plane at the nearest point of a convex shape, by the
+// distance itself in a distance field.
+float SweptShapeDistance(GpuCollider c, float3 from, float3 to, out float3 normal)
+{
+    float distance = ShapeDistance(c, to, normal);
+    float way = length(to - from);
+    if (distance < way)
+    {
+        float3 faceNormal;
+        float face = ShapeDistance(c, from, faceNormal);
+        if (face < 0.0)
+        {
+            if (distance < 0.0)
+            {
+                normal = faceNormal;
+                distance = face + dot(to - from, normal);
+            }
+        }
+        else if (face + distance <= way)
+        {
+            bool convex = (int)c.startPosition.w != SHAPE_SDF;
+            float3 direction = (to - from) / way;
+            float tolerance = 1e-3 * way;
+            float gone = 0.0;
+            for (int i = 0; i < 16 && face > tolerance && gone < way; i++)
+            {
+                float approach = convex ? -dot(direction, faceNormal) : 1.0;
+                gone = approach > 1e-6 ? gone + face / approach : way;
+                if (gone < way)
+                    face = ShapeDistance(c, from + gone * direction, faceNormal);
+            }
+            if (gone < way && face <= tolerance)
+            {
+                normal = faceNormal;
+                distance = face + (way - gone) * dot(direction, normal);
+            }
+        }
+    }
+    return distance;
+}
+
 #endif

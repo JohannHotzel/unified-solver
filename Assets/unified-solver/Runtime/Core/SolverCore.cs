@@ -1407,6 +1407,7 @@ namespace UnifiedSolver
             cmd.SetComputeFloatParam(f, ShaderIds.DiffuseSolidDistance, 2f * settings.particleRadius);
             cmd.SetComputeFloatParam(f, ShaderIds.DiffuseShapeDistance, settings.particleRadius);
             cmd.SetComputeIntParam(f, ShaderIds.ColliderCount, colliders.Count);
+            cmd.SetComputeFloatParam(f, ShaderIds.ColliderStepStart, (float)stepIndex / stepCount);
             cmd.SetComputeFloatParam(f, ShaderIds.ColliderT1, (stepIndex + 1f) / stepCount);
             useGrid &= grid.CellSize > 0f;
             cmd.SetComputeIntParam(f, ShaderIds.DiffuseUseGrid, useGrid ? 1 : 0);
@@ -1733,7 +1734,7 @@ namespace UnifiedSolver
                     }
                     if (foamStep)
                     {
-                        foam.RecordStep(cmd, settings, grid, activeCount, colliders.Count, (stepIndex + 1f) / stepCount,
+                        foam.RecordStep(cmd, settings, grid, activeCount, colliders.Count, stepIndex, stepCount,
                             liquids, stepEnd);
                     }
                     if (fluids && fluidForces)
@@ -1747,7 +1748,7 @@ namespace UnifiedSolver
                     RecordAdvectDiffuse(cmd, useGrid: false, stepIndex, stepCount);
                 if (foams)
                 {
-                    foam.RecordStep(cmd, settings, grid, 0, colliders.Count, (stepIndex + 1f) / stepCount,
+                    foam.RecordStep(cmd, settings, grid, 0, colliders.Count, stepIndex, stepCount,
                         hasLiquid: false, stepEnd);
                 }
             }

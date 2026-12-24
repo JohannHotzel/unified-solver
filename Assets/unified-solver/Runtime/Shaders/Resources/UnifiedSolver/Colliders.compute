@@ -34,7 +34,7 @@ RWStructuredBuffer<uint> _BodyContacts;
 
 // Contact of a particle at x, which was at xn at the start of the substep, with shape c. Returns the constraint
 // value, negative when violated; then n is the normal and surfaceMotion the motion of the surface point under the
-// particle during the substep.
+// particle during the substep. The particle leaves the shape on the side it came from (SweptShapeDistance).
 float ShapeConstraint(GpuCollider c, float3 x, float3 xn, out float3 n, out float3 surfaceMotion)
 {
     // No early return: Metal then warns of an uninitialised result.
@@ -46,19 +46,20 @@ float ShapeConstraint(GpuCollider c, float3 x, float3 xn, out float3 n, out floa
     ColliderPose(c, _ColliderT0, p0, q0);
     ColliderPose(c, _ColliderT1, p1, q1);
 
+    float3 localStart = InverseRotateVector(q0, xn - p0);
     float3 local = InverseRotateVector(q1, x - p1);
     // size.w bounds the shape around its origin; negative means unbounded (plane).
-    if (c.size.w < 0.0 || dot(local, local) <= (c.size.w + _ParticleRadius) * (c.size.w + _ParticleRadius))
+    float reach = c.size.w + _ParticleRadius + length(local - localStart);
+    if (c.size.w < 0.0 || dot(local, local) <= reach * reach)
     {
         float3 localNormal;
-        constraint = ShapeDistance(c, local, localNormal) - _ParticleRadius;
+        constraint = SweptShapeDistance(c, localStart, local, localNormal) - _ParticleRadius;
         if (constraint < 0.0)
         {
             // Overlap that existed at the start of the substep may only be removed at _MaxDepenetrationSpeed
             // (Small Steps Eq. 10), measured against the shape at the start of the substep.
             float3 unusedNormal;
-            float initialSeparation = ShapeDistance(c, InverseRotateVector(q0, xn - p0), unusedNormal)
-                - _ParticleRadius;
+            float initialSeparation = ShapeDistance(c, localStart, unusedNormal) - _ParticleRadius;
             constraint += max(-initialSeparation - _MaxDepenetrationSpeed * _SubstepDt, 0.0);
             n = RotateVector(q1, localNormal);
             surfaceMotion = (p1 + RotateVector(q1, local)) - (p0 + RotateVector(q0, local));

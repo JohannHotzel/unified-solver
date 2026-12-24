@@ -94,7 +94,7 @@ namespace UnifiedSolver
         /// <param name="frameFraction">The end of the step within the simulated frame, for the poses of the shapes.</param>
         /// <param name="hasLiquid">Whether any particle is liquid, so there may be new foam.</param>
         public void RecordStep(CommandBuffer cmd, SolverSettings settings, NeighborGrid grid, int activeCount,
-            int colliderCount, float frameFraction, bool hasLiquid, double now)
+            int colliderCount, int stepIndex, int stepCount, bool hasLiquid, double now)
         {
             FoamSettings foam = settings.foam;
             float dt = settings.timeStep;
@@ -110,7 +110,8 @@ namespace UnifiedSolver
             cmd.SetComputeIntParam(kernels, ShaderIds.TableSize, grid.TableSize);
             cmd.SetComputeFloatParam(kernels, ShaderIds.InvCellSize, useGrid ? 1f / grid.CellSize : 0f);
             cmd.SetComputeIntParam(kernels, ShaderIds.ColliderCount, colliderCount);
-            cmd.SetComputeFloatParam(kernels, ShaderIds.ColliderT1, frameFraction);
+            cmd.SetComputeFloatParam(kernels, ShaderIds.ColliderStepStart, (float)stepIndex / stepCount);
+            cmd.SetComputeFloatParam(kernels, ShaderIds.ColliderT1, (stepIndex + 1f) / stepCount);
             cmd.SetComputeIntParam(kernels, ShaderIds.GroundEnabled, settings.groundPlane ? 1 : 0);
             cmd.SetComputeVectorParam(kernels, ShaderIds.GroundPlane, new Vector4(0f, 1f, 0f, 0f));
             // The points are drawn much smaller than the liquid's particles and may come closer to a wall.

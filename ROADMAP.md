@@ -56,14 +56,14 @@ These decisions apply to every phase.
 
 ## Next work packages
 
-The list the user confirmed on 2026-12-24, in the order they are worked on. Details of 3–8 are under "Open points".
+The list the user confirmed on 2026-12-24. On 2026-12-25, packages 3–6 were moved ahead of 2. Details of 3–8 are under "Open points".
 
 | # | Package | State |
 |---|---|---|
 | 1 | **Performance**: find out what limits water and smoke on a MacBook, and make larger scenes possible | done, see [Work package 1](#work-package-1-performance) |
 | – | **Spray, foam and bubbles**, requested in between | done, see [Spray, foam and bubbles](#spray-foam-and-bubbles) |
 | 2 | **Setting up scenes**: previews in the editor of what a scene will look like, and hints about settings that do not fit | open |
-| 3 | **Contact direction** from the start of the substep: walls that end at the ground, thin walls, gas through cloth | open |
+| 3 | **Contact direction** from the start of the substep: walls that end at the ground, thin walls, gas through cloth | done, see [Work package 3](#work-package-3-contact-direction) |
 | 4 | **Minimum iterations** as soon as a solver holds fluid | open |
 | 5 | **Pile and buoyancy**: rest overlap | open |
 | 6 | **Ball drop**: is the jet physical? | open |
@@ -89,7 +89,7 @@ not block the next one. Details are in the phase sections, and the bounds of fai
   artefact of the solver.
 - **Dam break at 0.02 s with 3 substeps (phase 6)** fails now and then: `DamBreak_ThrowsNoParticles` finds a single
   particle outside its bounds in 12 of 80 runs. Before the neighbour loops ran in grid order it was 15 of 80, so work
-  package 1 did not cause it.
+  package 1 did not cause it. With the contact directions of work package 3 it is 3 of 40.
 - **Smoke and cloth, B6 (phase 8)** fails: the plume pushes the hanging cloth away by 0.7–0.8 cm, against the 2 cm
   required. At a time step of 0.02 s it is 0.1–0.2 cm.
   - The jet's momentum flux at the nozzle is about 0.03 N, a quarter of the cloth's weight (0.12 N).
@@ -98,15 +98,10 @@ not block the next one. Details are in the phase sections, and the bounds of fai
     drag.
 
 **Solver**
-- **Particles slip under walls that end at the ground** (follow-up after phase 7).
-  - A box collider pushes a particle to its nearest face. A particle pushed into a wall deeper than its height above
-    the ground is nearest to the wall's bottom face. The wall pushes it down, the ground pushes it back up, and it
-    slides under the wall.
-  - Thin walls flip the same way once a particle passes their middle.
-  - In the dam break at 120 steps per second, particles left the tank from the moment the front hit the far wall
-    (3.5 m/s, 3 cm per step).
-  - Possible fix: take the contact normal from the position at the start of the substep, where the particle was
-    still outside (like Flex's contact planes), instead of the nearest face of the current position.
+- **Fast solid particles can pass each other unseen** (work package 3). Pairs are listed once per step, where the
+  particles are predicted to be at its end. Two solid particles that are then more than 2.5 r apart, for example sand
+  that is predicted to be far behind a cloth, are not in the list, and no contact direction helps. With fluid and gas the
+  radius is 4.5 r. Possible fix: list pairs by their way through the step.
 - **Fluids blow apart with 1 iteration per substep** (follow-up after phase 8), at any substep count tried: the bath of
   scene 07 reached 34 m/s with 10 × 1 at 0.02 s and 41 m/s with 8 × 1 at 1/60 s. Since the default settings have 1
   iteration, a fluid added to a new solver explodes until the iterations are raised. Possible fixes: a warning, or a
@@ -159,9 +154,6 @@ not block the next one. Details are in the phase sections, and the bounds of fai
 **Gases and smoke (phase 8)**
 - **Smoke can flip through cloth folds closer than 4r.** No place there is 2r from both layers, so a marker squeezed
   between them may be pushed through one. In scene B, 3–5 of about 29 000 markers near the cloth crossed it.
-- **Gas tunnels through cloth at high relative speed.** In the second run of scene B, 10 of 506 gas particles
-  crossed the cloth at the first impact (3–4 m/s). The contact normal comes from the current positions, the same
-  cause as the walls in the solver points above.
 - **Limits of the smoke's projection:**
   - cloth that moves farther than about 4r per step relative to the smoke;
   - at most 16 solid particles per marker (`MAX_NEARBY_SOLIDS`).
@@ -1625,6 +1617,45 @@ smoke still keeps up with 50 steps per second, and the water runs about 10 % too
   24 times, and each of these small dispatches takes about 2.6 µs however little it does. Cloth does not need as many
   iterations as water, so sweeping it less often would save up to 1 ms of 7 ms. Left for later.
 - The curvature flow of the water surface: 1.3–2.9 ms per frame for 40 iterations at 2560 × 1440.
+
+### Work package 3: contact direction
+
+A contact used to push a particle to where the way out was shortest from its current position. Once a particle was deep
+enough inside, that was the wrong side: water left tanks under walls that end at the ground, walls thinner than the way
+of a substep did not stop anything fast, and gas passed cloth.
+
+**What changed:** the direction now comes from where the contact began.
+- **Shapes** (`SweptShapeDistance` in `ColliderShapes.hlsl`): the way of the particle through the substep, seen from the
+  moving shape, is followed to the point where it enters, and the particle is held in front of the plane there. That also
+  catches particles that went all the way through. Smoke and foam use the same function with their way through a step.
+- **Particles** (`FirstTouch` in `Contacts.compute`): the normal is that of the first moment in which the two touch, or
+  that of the start of the substep if they overlapped already. Reversing only pairs that had passed each other's centre
+  would not have been enough: gas passes a cloth between its particles.
+
+**Tests** (`ContactDirectionTests`, bounds set before the first run: not one particle on the wrong side), at 0.02 s with
+3 × 4. "Before" is the solver without the change:
+
+| Scene | before | after |
+|---|---|---|
+| Wall that ends at the ground, 5 m/s | 41 of 200 | 0 |
+| Wall 1 cm thick, 5 m/s, straight or turned | 200 of 200 | 0 |
+| The same wall as a distance field, 2 cm thick | 156 of 200 | 0 |
+| Capsule 2 cm, sphere 4 cm thick | 156, 44 of 200 | 0 |
+| Wall 1 cm thick that moves at resting particles | not comparable, see below | 0 |
+| Smoke at a wall 1 cm thick | 200 of 200 | 0 |
+| Gas at a sheet of particles, 5 m/s | up to 1 of 16 at a time | 0 |
+
+- Two scenes were made harder before the change because they did not show the fault: the wall at the ground without
+  friction, which had stopped the particles inside it, and the gas at 5 instead of 4 m/s.
+- The moving wall was wrong at first: a shape is at rest in the first step that sees it, so it jumped over the particles.
+  It was corrected after the change, so there is no number from before.
+
+**The dam break** with walls that end at the ground: 4–8 particles outside in each of 6 runs before, none in 6 runs after.
+
+**Cost:** none that shows. 16 384 grains of sand at 20 × 1 take 1.4–1.5 instead of 1.5–1.6 ms, water at 3 × 4 takes
+2.6–2.8 instead of 2.6–2.7 ms.
+
+**Full suite:** 193 of 197 pass, 1 is skipped, and the same 3 as before fail.
 
 ### Spray, foam and bubbles
 
