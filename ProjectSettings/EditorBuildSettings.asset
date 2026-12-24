@@ -38,6 +38,12 @@ EditorBuildSettings:
   - enabled: 1
     path: Assets/unified-solver/Samples/Scenes/10_Playground.unity
     guid: b3ebfd0a7ccb1440da3bf66a8e17a42f
+  - enabled: 1
+    path: Assets/unified-solver/Samples/Scenes/11_LargeWater.unity
+    guid: d9c5a4d9d49214973b12ae149f80187e
+  - enabled: 1
+    path: Assets/unified-solver/Samples/Scenes/12_LargeSmoke.unity
+    guid: d0e54e8b3986847e99ccc32fb451bc63
   m_configObjects:
     com.unity.input.settings.actions: {fileID: -944628639613478452, guid: 052faaac586de48259a63d0c4782560b, type: 3}
   m_UseUCBPForAssetBundles: 0

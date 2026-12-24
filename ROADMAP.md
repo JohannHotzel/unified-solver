@@ -41,8 +41,8 @@ These decisions apply to every phase.
    where the particles would be at the end of the step without constraints (Flex Alg. 1, PBF Alg. 1) and reused
    across all substeps (SmallSteps §4.2, Flex §9).
 5. **Phase = group id + flags** (self-collide, fluid). The phase decides which contacts are generated (Flex §3).
-6. **GPU data layout:** the neighbour grid sorts particle indices by cell (Flex §9); particle data keeps its slot
-   (see the phase 2 notes). Contacts and density are solved per particle (gather, no atomics). Static constraints scatter with fixed-point `InterlockedAdd` (Flex Alg. 2/3).
+6. **GPU data layout:** a particle keeps its slot. The neighbour grid sorts slot indices by cell (Flex §9), and the
+   neighbour loops read copies of the particle data in grid order (see "Work package 1"). Contacts and density are solved per particle (gather, no atomics). Static constraints scatter with fixed-point `InterlockedAdd` (Flex Alg. 2/3).
 7. **Dynamic particle allocation from the start.** Emitters, tearing and spawning need it.
 8. **Assets vs. actors.** Expensive preprocessing (voxelization, SDF, cloth topology, tethers) is baked in the
    editor into ScriptableObjects. Actors only instantiate them at runtime.
@@ -56,7 +56,7 @@ The list the user confirmed on 2026-12-24, in the order they are worked on. Deta
 
 | # | Package | State |
 |---|---|---|
-| 1 | **Performance**: find out what limits water and smoke on a MacBook, and make larger scenes possible | in progress |
+| 1 | **Performance**: find out what limits water and smoke on a MacBook, and make larger scenes possible | done, see [Work package 1](#work-package-1-performance) |
 | 2 | **Setting up scenes**: previews in the editor of what a scene will look like, and hints about settings that do not fit | open |
 | 3 | **Contact direction** from the start of the substep: walls that end at the ground, thin walls, gas through cloth | open |
 | 4 | **Minimum iterations** as soon as a solver holds fluid | open |
@@ -283,6 +283,7 @@ and the HUD shows no GPU time; measure GPU cost there with a Metal frame capture
 - **No physical reordering.** The grid sorts slot indices; particle data stays in its stable slot. Reordering
   would need a remap of every constraint and actor on each sort, and its benefit (cache locality) cannot be
   measured here because Metal reports no GPU time to the solver. Revisit with a frame capture once scenes are large.
+  (Revisited in [Work package 1](#work-package-1-performance): copies in grid order, slots stay as they are.)
 - **Neighbour lists** hold up to 64 entries per particle (256 B); the true count is stored, so an overflow is
   detectable. The margin is capped at 1.5 r, which keeps dense packings at about 32 candidates.
 - A neighbour is accepted only from the grid cell it lies in, so cells that share a hash bucket list no pair twice.
@@ -1570,6 +1571,49 @@ Requested on 2026-12-24: one scene where all systems meet, at 0.02 s, with bodie
   cloth shadowed itself with a fine pattern. Hidden particles now have no normal.
 - **Test results:** 176 passed, 1 skipped, 4 failed. The new `GrabTests` pass. The failures are open points from before:
   the ring pile, the buoyancy test, the ball drop and B6 of the smoke and cloth scene.
+
+### Work package 1: performance
+
+Requested on 2026-12-24: find out why water and smoke run badly on a MacBook, so that larger scenes become possible.
+All times are from a MacBook with an M4 (10 GPU cores), in the editor. Metal gives the solver no GPU times, so single
+kernels are timed by repeating their dispatch and waiting for a read-back.
+
+**What limited it**
+- The CPU does not matter: 0.2 ms per step.
+- **Cache misses.** The neighbour loops read particles by slot. Once water is stirred, neighbours in space lie far
+  apart in memory: 65 536 stirred particles took twice as long as the same particles in their initial lattice order.
+- **Contacts of water with water.** They were visited and skipped one by one, about 13 % of a step.
+- **Pixels.** At 2560 × 1440, ambient occlusion took 3–4 ms and the smoke sprites 10 ms per frame.
+
+**What changed**
+- **Copies in grid order.** Positions, phases and velocities are gathered into buffers sorted by cell before the
+  kernels that need them, and neighbour lists hold sorted indices. The grid hashes blocks of 4³ cells and orders the
+  cells of a block along a Morton curve. A gather takes 10 µs for 65 536 particles. Slots, constraints and actors
+  know nothing about it. Only visiting the particles in grid order, without sorting the data, gained nothing.
+- **Neighbour lists put solids first**, so a fluid particle's contacts stop where the fluid begins. A solver with
+  fluid only skips contacts altogether.
+- **Smoke** is drawn at half resolution with at most 540 lines, reads the scene depth from one shared copy, and
+  shades in half precision. The project's ambient occlusion runs at half resolution.
+
+| One step at 3 × 4 | before | after |
+|---|---|---|
+| 16 384 stirred water particles | 7.3 ms | 2.8 ms |
+| 65 536 stirred water particles | 41.7 ms | 11.8 ms |
+| `08_SmokeRoom` (16 384 gas, 65 536 smoke) | 10.2 ms | 3.7 ms |
+
+**Larger scenes.** Both run in the editor in real time at the default window size. At 2560 × 1440 a frame with one step
+in it takes 27 ms with the water and 22 ms with the smoke; the solver takes at most 2 steps per frame, so there the
+smoke still keeps up with 50 steps per second, and the water runs about 10 % too slow.
+- **`11_LargeWater`:** 65 000 water particles and 6 floating boxes in a basin with piers and a wave paddle,
+  16 ms per step. The boxes cost about 3 ms of it, because then contacts and shape matching run.
+- **`12_LargeSmoke`:** 41 000 gas and 131 072 smoke particles in a hall with two fires and a shelf, 9.5 ms per step.
+
+**What limits it now**
+- Water and smoke: the two density loops, about half of a step. Fewer iterations would be the only large gain.
+- `10_Playground`: the number of dispatches, not the particles. A step of 6 × 4 solves 17 constraint colours
+  24 times, and each of these small dispatches takes about 2.6 µs however little it does. Cloth does not need as many
+  iterations as water, so sweeping it less often would save up to 1 ms of 7 ms. Left for later.
+- The curvature flow of the water surface: 1.3–2.9 ms per frame for 40 iterations at 2560 × 1440.
 
 ### Phase 9: Polish and extensions
 

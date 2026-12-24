@@ -40,6 +40,10 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
    - `10_Playground`: everything in one solver, to be dragged about with the mouse: rigid, soft and plastic bodies,
      cloth, a ball, ropes, sand, water with a tap and an overflow, and smoke. Drag with the left button, scroll to
      push away or pull closer. W toggles the wind, P the particles, R rebuilds.
+   - `11_LargeWater`: 65 000 water particles in a basin with piers, floating boxes and a paddle that makes waves.
+     P switches to the particles, R lets the water go again.
+   - `12_LargeSmoke`: 41 000 gas and 131 072 smoke particles in a hall with two fires and a shelf. P shows the gas
+     particles, R starts again.
    All samples run at a time step of 0.02 s, see [Time step](#time-step).
 3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
    `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
@@ -214,8 +218,9 @@ Tips:
 - **Half resolution** (the default) is about four times cheaper and smooths further for the same number of
   iterations.
 - **Performance:** the fluid pass is cheaper than the solver. The solver's cost grows with substeps × iterations per
-  second, plus one neighbour search per step. A frame drops the steps it has no time for, so a step has to fit into
-  a frame.
+  second, plus one neighbour search per step. The solver drops steps it has no time for, and the water then runs in
+  slow motion. For scale: on a MacBook with an M4, a step of 3 × 4 takes about 3 ms for 16 000 water particles and
+  12 ms for 65 000, and at 0.02 s there are 20 ms for it and the rendering.
 
 ## Gases and smoke
 
@@ -251,8 +256,9 @@ Tips:
 - **Steps:** at a time step of 0.02 s, scene 08 uses 3 substeps with 4 iterations and scene 09, where gas and cloth
   meet, 3 substeps with 6. Flex's 2 steps of 1/120 s per frame with 6 iterations work too. With 1 substep at 0.02 s
   the cloth swings as if through honey and gets tangled.
-- **Smoke costs about as much as the gas:** 65 536 smoke particles take about as long per step as 16 384 gas
-  particles.
+- **Smoke is cheap to simulate:** 65 536 smoke particles take a tenth of a step with 16 384 gas particles. Drawing
+  them costs more, and grows with the screen area they cover. **Max Lines** and **Resolution Scale** of the smoke
+  renderer limit it.
 - **Removal without smoke needs enough smoke.** A low smoke rate thins out the plume. Leave it off for gas that fills
   a closed room.
 - **Drag stops jets.** Flex's drag of 50/s stops a jet of 1.5 m/s within about 0.3 m. Lower it for jets that should

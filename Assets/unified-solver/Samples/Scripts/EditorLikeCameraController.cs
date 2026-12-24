@@ -65,10 +65,17 @@ namespace UnifiedSolver.Samples
 
             //  ZOOM (SCROLL)
             float scroll = Mouse.current.scroll.ReadValue().y;
-            if (ZoomEnabled && Mathf.Abs(scroll) > 0.01f)
+            if (ZoomEnabled && Mathf.Abs(scroll) > 0.01f && PointerIsInView())
             {
                 cam.transform.position += cam.transform.forward * (scroll * zoomSpeed * Time.deltaTime);
             }
+        }
+
+        // The input system also reports scrolling in other windows, in the editor for example over the inspector.
+        static bool PointerIsInView()
+        {
+            Vector2 pointer = Mouse.current.position.ReadValue();
+            return Application.isFocused && new Rect(0f, 0f, Screen.width, Screen.height).Contains(pointer);
         }
     }
 }
