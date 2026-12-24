@@ -201,6 +201,9 @@ namespace UnifiedSolver
         [Range(0f, MaxSurfaceTension)]
         public float gasCohesion = 0f;
 
+        [Header("Spray, foam and bubbles")]
+        public FoamSettings foam = new();
+
         /// <summary>Length of one substep in seconds.</summary>
         public float SubstepDeltaTime => timeStep / substeps;
 
@@ -256,6 +259,8 @@ namespace UnifiedSolver
             gasDrag = Clamp(gasDrag, 0f, MaxGasDrag, 50f);
             gasTurbulence = Clamp(gasTurbulence, 0f, MaxGasTurbulence, 0f);
             gasCohesion = Clamp(gasCohesion, 0f, MaxSurfaceTension, 0f);
+            foam ??= new FoamSettings();
+            foam.Validate();
         }
 
         static bool IsFinite(Vector3 v) => float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z);

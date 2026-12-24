@@ -51,6 +51,7 @@
 
 #include "../../SolverCommon.hlsl"
 #include "../../ColliderShapes.hlsl"
+#include "../../DiffuseCommon.hlsl"
 
 RWStructuredBuffer<float4> _Positions;     // xyz position, w inverse mass
 RWStructuredBuffer<float4> _PrevPositions;
@@ -60,9 +61,9 @@ RWStructuredBuffer<int> _Phases;
 StructuredBuffer<uint> _ActiveSlots;
 uint _ActiveCount;
 
-// Grid order (Neighbors.compute): neighbour lists and copies, all per sorted index.
+// Grid order (Neighbors.compute): neighbour lists and copies, all per sorted index; the positions are in
+// DiffuseCommon.hlsl.
 StructuredBuffer<uint> _SortedSlots;
-StructuredBuffer<float4> _SortedPositions;
 StructuredBuffer<float4> _SortedVelocities;
 StructuredBuffer<int> _SortedPhases;
 RWStructuredBuffer<float4> _SortedGasStates;
@@ -77,12 +78,6 @@ RWStructuredBuffer<float4> _FluidVorticity;      // xyz: vorticity omega_i, w: |
 RWStructuredBuffer<float4> _FluidBoundary;       // xyz: s grad B of the shapes and ground, w: s B (BoundaryDensity)
 
 RWStructuredBuffer<float4> _GasStates;           // per slot, xyz: vortex strength omega_i of gas in 1/s^2, w: temperature T
-
-StructuredBuffer<GpuCollider> _Colliders;
-uint _ColliderCount;
-float _ColliderT1;              // fraction of the frame at the end of the substep (Colliders.compute)
-float4 _GroundPlane;            // xyz normal, w offset
-uint _GroundEnabled;
 
 float _KernelRadius;            // h
 float _Poly6Coefficient;        // 315 / (64 pi h^3)
@@ -659,55 +654,15 @@ struct DiffuseParticle
     float lifetime;
 };
 
-#define DIFFUSE_MAX_SOLIDS 16
-
 RWStructuredBuffer<DiffuseParticle> _DiffuseParticles;
 uint _DiffuseCapacity;
 float _DiffuseDt;              // length of the step
 float _DiffuseWindDecay;       // e^(-k dt): an isolated diffuse particle relaxes towards the wind (Flex Eq. 29, rho = 0)
 float _DiffuseSolidDistance;   // 2r: diffuse particles keep the distance of a fluid particle from solid particles
-float _DiffuseShapeDistance;   // r: and from shapes and the ground
 uint _DiffuseUseGrid;          // 0 while the solver has no particles: the grid is stale
-StructuredBuffer<uint> _CellStarts;
-uint _TableSize;
-float _InvCellSize;
 StructuredBuffer<DiffuseParticle> _DiffuseWrites;  // new diffuse particles, see WriteDiffuseParticles
-StructuredBuffer<float4> _SortedStepStart;         // positions at the start of the step, per sorted index
 uint _DiffuseWriteCount;
 uint _DiffuseWriteStart;
-
-// Offset of cell c of the 3 x 3 x 3 block around a cell, c in [0, 27).
-int3 CellOffset(uint c)
-{
-    return int3(c % 3u, (c / 3u) % 3u, c / 9u) - 1;
-}
-
-// Moves x out of the shapes and the ground to the distance of a fluid particle's centre from them.
-float3 KeepOutOfShapes(float3 x)
-{
-    if (_GroundEnabled != 0)
-    {
-        float distance = dot(_GroundPlane.xyz, x) + _GroundPlane.w;
-        if (distance < _DiffuseShapeDistance)
-            x += (_DiffuseShapeDistance - distance) * _GroundPlane.xyz;
-    }
-    for (uint k = 0; k < _ColliderCount; k++)
-    {
-        GpuCollider c = _Colliders[k];
-        float3 position;
-        float4 rotation;
-        ColliderPose(c, _ColliderT1, position, rotation);
-        float3 local = InverseRotateVector(rotation, x - position);
-        float reach = c.size.w + _DiffuseShapeDistance;
-        if (c.size.w >= 0.0 && dot(local, local) > reach * reach)
-            continue;
-        float3 localNormal;
-        float phi = ShapeDistance(c, local, localNormal);
-        if (phi < _DiffuseShapeDistance)
-            x += (_DiffuseShapeDistance - phi) * RotateVector(rotation, localNormal);
-    }
-    return x;
-}
 
 // Once per step, after the velocity update of the last substep (Flex Alg. 1, steps 24-25). The velocity of a diffuse
 // particle is that of the fluid around it, Flex Eq. 28: v(x_s) = sum_j v_j W(x_s - x_j) / sum_j W(x_s - x_j) over
@@ -740,32 +695,15 @@ void AdvectDiffuse(uint3 id : SV_DispatchThreadID)
         return;
 
     float h2 = _KernelRadius * _KernelRadius;
-    float solidSq = _DiffuseSolidDistance * _DiffuseSolidDistance;
-    // Moves of up to one more solid distance per step are covered (the cells reach 4.5r, minus the margin).
-    float reach = _DiffuseSolidDistance + clamp(1.5 * length(p.velocity) * _DiffuseDt, 0.5 * _DiffuseSolidDistance,
-        _DiffuseSolidDistance);
-    float reachSq = reach * reach;
+    float reach = SolidReach(_DiffuseSolidDistance, p.velocity, _DiffuseDt);
     float weightSum = 0.0;
     float3 velocitySum = 0.0;
-    uint solids[DIFFUSE_MAX_SOLIDS];
+    uint solids[MAX_NEARBY_SOLIDS];
     uint solidCount = 0;
     if (_DiffuseUseGrid != 0)
     {
         int3 cell = CellCoord(p.position, _InvCellSize);
-        // Bit c is set if cell c is the first of the 27 with its bucket (unrolled, so the hashes stay in registers).
-        uint firstMask = 0;
-        uint buckets[27];
-        [unroll]
-        for (uint i = 0; i < 27; i++)
-        {
-            buckets[i] = HashCell(cell + CellOffset(i), _TableSize - 1);
-            bool repeated = false;
-            [unroll]
-            for (uint b = 0; b < i; b++)
-                repeated = repeated || buckets[b] == buckets[i];
-            firstMask |= repeated ? 0u : 1u << i;
-        }
-
+        uint firstMask = DistinctBuckets(cell);
         for (uint c = 0; c < 27; c++)
         {
             if ((firstMask & (1u << c)) == 0)
@@ -789,16 +727,8 @@ void AdvectDiffuse(uint3 id : SV_DispatchThreadID)
                             _GasSmoke[_SortedSlots[k]] = 1u;
                     }
                 }
-                else if (solidCount < DIFFUSE_MAX_SOLIDS)
-                {
-                    // Kept if the solid's way through the step comes within reach.
-                    float3 from = _SortedStepStart[k].xyz;
-                    float3 path = _SortedPositions[k].xyz - from;
-                    float t = saturate(dot(p.position - from, path) / max(dot(path, path), 1e-20));
-                    float3 gap = p.position - (from + t * path);
-                    if (dot(gap, gap) < reachSq)
-                        solids[solidCount++] = k;
-                }
+                else
+                    AddSolid(solids, solidCount, k, p.position, reach);
             }
         }
     }
@@ -807,67 +737,7 @@ void AdvectDiffuse(uint3 id : SV_DispatchThreadID)
     p.velocity = weightSum > 0.0 ? velocitySum / weightSum : _Wind + (p.velocity - _Wind) * _DiffuseWindDecay;
     p.position += p.velocity * _DiffuseDt;
 
-    // Out of the solid particles. A sphere counts if the particle's way through the step relative to it, a straight
-    // line, came into it, even if the particle ends outside it: a cloth that passed the particle between its
-    // particles leaves it just outside the spheres on either side of its way, and leaving only some of them tilts the
-    // way out into the others. The particle goes back through a sphere only if it started on the side it leaves to:
-    // between two layers of a folded cloth closer than 4r there is no way out, and it stays between them instead of
-    // being pushed through one. A second round only pushes the particle out of spheres the first one moved it into,
-    // never through one.
-    for (uint round = 0; round < 2 && solidCount > 0; round++)
-    {
-        float3 direction = 0.0;  // away from those spheres at the end of the step, weighted by how deep it came
-        float3 cameFrom = 0.0;   // the same at the start of the step
-        uint entered = 0;        // bit s: sphere s counts
-        for (uint s = 0; s < solidCount; s++)
-        {
-            uint solid = solids[s];
-            float3 now = p.position - _SortedPositions[solid].xyz;
-            float3 before = start - _SortedStepStart[solid].xyz;
-            float3 path = now - before;
-            float t = saturate(-dot(before, path) / max(dot(path, path), 1e-20));
-            float3 closest = before + t * path;
-            float closestSq = dot(closest, closest);
-            if (closestSq >= solidSq || (round > 0 && dot(now, now) >= solidSq))
-                continue;
-            entered |= 1u << s;
-            float depth = _DiffuseSolidDistance - sqrt(closestSq);
-            float nowSq = dot(now, now);
-            float beforeSq = dot(before, before);
-            if (nowSq > 1e-12 * solidSq)
-                direction += now * (depth * rsqrt(nowSq));
-            if (beforeSq > 1e-12 * solidSq)
-                cameFrom += before * (depth * rsqrt(beforeSq));
-        }
-        float directionSq = dot(direction, direction);
-        float cameFromSq = dot(cameFrom, cameFrom);
-        bool hasDirection = directionSq > 1e-12 * solidSq;
-        bool hasCameFrom = cameFromSq > 1e-12 * solidSq;
-        float3 n = 0.0;
-        if (hasCameFrom && (!hasDirection || dot(cameFrom, direction) < 0.5 * sqrt(cameFromSq * directionSq)))
-            n = cameFrom * rsqrt(cameFromSq);
-        else if (hasDirection)
-            n = direction * rsqrt(directionSq);
-        else
-            break;
-        // Along n to where the last of those spheres ends: the far root of |d + t n| = 2r, where the line meets it.
-        float exitDistance = 0.0;
-        for (uint e = 0; e < solidCount; e++)
-        {
-            if ((entered & (1u << e)) == 0)
-                continue;
-            uint solid = solids[e];
-            float3 d = p.position - _SortedPositions[solid].xyz;
-            float b = dot(n, d);
-            if (b < 0.0 && (round > 0 || dot(n, start - _SortedStepStart[solid].xyz) <= 0.0))
-                continue;
-            float discriminant = b * b - (dot(d, d) - solidSq);
-            if (discriminant > 0.0)
-                exitDistance = max(exitDistance, sqrt(discriminant) - b);
-        }
-        p.position += exitDistance * n;
-    }
-
+    p.position = KeepOutOfSolids(start, p.position, solids, solidCount, _DiffuseSolidDistance);
     p.position = KeepOutOfShapes(p.position);
     p.age += _DiffuseDt;
     _DiffuseParticles[id.x] = p;

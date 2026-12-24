@@ -98,6 +98,7 @@ namespace UnifiedSolver
         int densityCount;                       // particles with a density from the last step
 
         readonly DiffuseParticleSet diffuse;
+        readonly FoamParticleSet foam;
         readonly GasHeaterSet heaters = new();
         readonly Vector4[] restPositionsCpu;
         bool restPositionsDirty;
@@ -210,6 +211,7 @@ namespace UnifiedSolver
             gasStates = CreateBuffer(capacity, 16, "GasStates");
             gasSmoke = CreateBuffer(capacity, sizeof(uint), "GasSmoke");
             diffuse = new DiffuseParticleSet(settings.maxDiffuseParticles);
+            foam = new FoamParticleSet(settings.foam.maxParticles);
             grid = new NeighborGrid(capacity);
             grab = new ParticleGrab();
 
@@ -334,6 +336,12 @@ namespace UnifiedSolver
 
         /// <summary>Whether a diffuse particle may be alive after the last step: false lets renderers skip work.</summary>
         internal bool HasDiffuseParticles => diffuse.MayBeAlive(stats.SimulatedTime);
+
+        /// <summary>Spray, foam and bubbles, set up by <see cref="SolverSettings.foam"/>.</summary>
+        internal FoamParticleSet Foam => foam;
+
+        /// <summary>Whether spray, foam or bubbles may be alive after the last step.</summary>
+        internal bool HasFoam => foam.MayBeAlive(stats.SimulatedTime);
 
         /// <summary>
         /// Advances the clock by <paramref name="deltaTime"/> and runs all steps that are due, up to
@@ -1074,6 +1082,7 @@ namespace UnifiedSolver
             gasStates.Release();
             gasSmoke.Release();
             diffuse.Dispose();
+            foam.Dispose();
             heaters.Dispose();
             drains.Dispose();
             distanceConstraints.Dispose();
@@ -1235,6 +1244,8 @@ namespace UnifiedSolver
             cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.CellStarts, grid.CellStarts);
             cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.SortedStepStart, sortedStepStart);
             cmd.SetComputeBufferParam(fluidKernels, advectDiffuseKernel, ShaderIds.GasSmoke, gasSmoke);
+
+            foam.Bind(cmd, grid, sortedStepStart, sortedVelocities, fluidNormals, colliders);
 
             ComputeShader m = shapeMatchingKernels;
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.Positions, positions);
@@ -1530,16 +1541,20 @@ namespace UnifiedSolver
             bool gases = gasCount > 0 && activeCount > 0;
             bool advectDiffuse = diffuse.Capacity > 0 &&
                 diffuse.MayBeAlive(stats.SimulatedTime + stepIndex * (double)settings.timeStep);
+            // Foam outlives the liquid it came from.
+            double stepEnd = stats.SimulatedTime + (stepIndex + 1) * (double)settings.timeStep;
+            bool liquids = fluidCount > gasCount;
+            bool foams = foam.Capacity > 0 && (liquids || foam.MayBeAlive(stepEnd));
             if (gases)
                 RecordGasTemperatures(cmd);
             cmd.SetComputeFloatParam(particleKernels, ShaderIds.GasBuoyancy, settings.gasBuoyancy);
             cmd.BeginSample(SolverProfiling.CollisionDetection);
             if (activeCount > 0)
                 RecordStepPrediction(cmd);
-            // Diffuse particles look up fluid within h and solids around them in the same grid, so its cells cover the
+            // Diffuse particles and foam look up fluid within h and solids around them in the same grid, so its cells cover the
             // fluid kernel while any live; pairs without fluid are still listed at the contact radius only.
             grid.RecordBuild(cmd, predicted, phases, restPositions, activeSlots, activeCount,
-                settings.ContactSearchRadius, fluids || advectDiffuse ? settings.FluidSearchRadius : 0f,
+                settings.ContactSearchRadius, fluids || advectDiffuse || foams ? settings.FluidSearchRadius : 0f,
                 RestFilterFactor * 2f * settings.particleRadius);
             cmd.EndSample(SolverProfiling.CollisionDetection);
 
@@ -1636,7 +1651,7 @@ namespace UnifiedSolver
 
                     if (contacts)
                         grid.RecordGather(cmd, prevPositions, sortedPrevPositions);
-                    if (substep == 0 && (contacts || advectDiffuse))
+                    if (substep == 0 && (contacts || advectDiffuse || foams))
                         grid.RecordGather(cmd, stepStart, sortedStepStart);
 
                     for (int iteration = 0; iteration < settings.iterations; iteration++)
@@ -1692,9 +1707,9 @@ namespace UnifiedSolver
 
                     cmd.DispatchCompute(particleKernels, updateVelocitiesKernel, particleGroups, 1, 1);
 
-                    // For the diffuse particles, the fluid forces and the fluid surface renderer.
+                    // For the diffuse particles, the foam, the fluid forces and the fluid surface renderer.
                     bool lastSubstep = substep == settings.substeps - 1;
-                    if (fluids && (fluidForces || lastSubstep) || advectDiffuse && lastSubstep)
+                    if (fluids && (fluidForces || lastSubstep) || (advectDiffuse || foams) && lastSubstep)
                     {
                         grid.RecordGather(cmd, positions, grid.SortedPositions);
                         grid.RecordGather(cmd, velocities, sortedVelocities);
@@ -1708,22 +1723,33 @@ namespace UnifiedSolver
                     // Velocity forces of the fluid after the velocity update (PBF Alg. 1, lines 20-22): XSPH
                     // viscosity, vorticity confinement, surface tension and adhesion (Akinci et al. 2013), and the
                     // drag and baroclinic turbulence of gas (Flex Eq. 29-32).
-                    if (fluids && fluidForces)
+                    // The foam of a step needs the surface normals even without surface tension.
+                    bool foamStep = foams && lastSubstep;
+                    if (fluids && (fluidNormalsOrVorticity || liquids && foamStep))
                     {
                         if (gasTurbulence)
                             grid.RecordGather(cmd, gasStates, sortedGasStates);
-                        if (fluidNormalsOrVorticity)
-                        {
-                            cmd.DispatchCompute(fluidKernels, fluidVorticityNormalsKernel, particleGroups, 1, 1);
-                        }
-                        cmd.DispatchCompute(fluidKernels, fluidForcesKernel, particleGroups, 1, 1);
+                        cmd.DispatchCompute(fluidKernels, fluidVorticityNormalsKernel, particleGroups, 1, 1);
                     }
+                    if (foamStep)
+                    {
+                        foam.RecordStep(cmd, settings, grid, activeCount, colliders.Count, (stepIndex + 1f) / stepCount,
+                            liquids, stepEnd);
+                    }
+                    if (fluids && fluidForces)
+                        cmd.DispatchCompute(fluidKernels, fluidForcesKernel, particleGroups, 1, 1);
                 }
                 cmd.EndSample(SolverProfiling.Substeps);
             }
-            else if (advectDiffuse)
+            else
             {
-                RecordAdvectDiffuse(cmd, useGrid: false, stepIndex, stepCount);
+                if (advectDiffuse)
+                    RecordAdvectDiffuse(cmd, useGrid: false, stepIndex, stepCount);
+                if (foams)
+                {
+                    foam.RecordStep(cmd, settings, grid, 0, colliders.Count, (stepIndex + 1f) / stepCount,
+                        hasLiquid: false, stepEnd);
+                }
             }
 
             cmd.EndSample(SolverProfiling.Step);

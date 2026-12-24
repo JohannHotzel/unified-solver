@@ -1,0 +1,246 @@
+// Spray, foam and bubbles after Ihmsen et al. 2012, "Unified Spray, Foam and Bubbles for Particle-Based Fluids": points
+// without mass that liquid creates where it traps air or breaks, and that act on nothing.
+//
+// SpawnFoam creates them (Ihmsen §3.1) and MoveFoam moves them (§3.2), once per step. What a particle is follows from
+// the liquid around it and can change in every step:
+//  - spray, with few liquid particles around it, flies on its own;
+//  - bubbles, inside the liquid, are dragged along by it and rise;
+//  - foam floats on the surface.
+// The particles live in a ring: new ones replace the oldest. The ring is only touched on the GPU.
+
+#pragma kernel SpawnFoam
+#pragma kernel MoveFoam
+
+#include "../../SolverCommon.hlsl"
+#include "../../ColliderShapes.hlsl"
+#include "../../DiffuseCommon.hlsl"
+
+// Fewer liquid particles than this within h: spray (Ihmsen: 6).
+#define SPRAY_NEIGHBORS 6
+// Most new particles per liquid particle and step.
+#define MAX_SPAWN 16
+// How far below a particle on the surface the liquid around it lies on average, in h: the centroid of a half ball with
+// the weight 1 - r / h.
+#define SURFACE_OFFSET 0.3
+// Range of that offset over which a particle goes from resting to rising at full speed.
+#define SURFACE_RANGE 0.15
+// Smallest length of Akinci's normal at the surface. On a flat surface it is 1.5, inside the liquid about 0.
+#define SURFACE_NORMAL 0.75
+
+// Mirrors UnifiedSolver.FoamParticle.
+struct FoamParticle
+{
+    float3 position;
+    float timeLeft;   // seconds; dead at 0
+    float3 velocity;
+    float depth;      // -1 spray, 0 foam at the surface, up to 1 bubble inside the liquid
+};
+
+RWStructuredBuffer<FoamParticle> _FoamParticles;
+RWStructuredBuffer<uint> _FoamSpawned;   // [0]: particles created so far; modulo the capacity: next place
+uint _FoamCapacity;
+
+// The particles in grid order (Neighbors.compute, Fluids.compute); the positions are in DiffuseCommon.hlsl.
+StructuredBuffer<float4> _SortedVelocities;
+StructuredBuffer<int> _SortedPhases;
+StructuredBuffer<uint> _Neighbors;
+StructuredBuffer<uint2> _NeighborCounts;
+StructuredBuffer<float4> _FluidNormals;  // Akinci's normals, into the liquid
+uint _ActiveCount;
+
+float _KernelRadius;       // h
+float _ParticleRadius;     // r
+float _StepDt;
+float3 _Gravity;
+uint _FoamSeed;            // changes every step
+uint _FoamUseGrid;         // 0 while the solver has no particles: the grid is stale
+float _FoamAirRate;        // new particles per liquid particle and second where the most air is trapped
+float _FoamCrestRate;      // the same at the crest of a breaking wave
+float2 _FoamAirSpeed;      // the ranges over which the three measures of SpawnFoam rise from 0 to 1
+float2 _FoamCrestCurvature;
+float2 _FoamSpeed;
+float2 _FoamLifetime;      // shortest and longest
+float _FoamDragBlend;      // 1 - e^(-k dt)
+float3 _FoamRise;          // velocity at which bubbles rise through the liquid
+
+bool IsLiquid(int phase)
+{
+    return IsFluid(phase) && !IsGas(phase);
+}
+
+// Ihmsen Eq. 1: 0 below the range, 1 above it.
+float Ramp(float value, float2 range)
+{
+    return saturate((value - range.x) / max(range.y - range.x, 1e-6));
+}
+
+// Random numbers in [0, 1) (PCG).
+float Random(inout uint state)
+{
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (float)(((word >> 22u) ^ word) >> 8u) / 16777216.0;
+}
+
+// How much air liquid particle i traps comes from the speeds at which its neighbours move towards it (Ihmsen Eq. 2). At
+// the crest of a wave, the surface is convex and moves along its normal (Eq. 4-7). Both only count as far as the
+// particle is fast (Eq. 8). Ihmsen sums the first two over the neighbours; here they are means, so their ranges do not
+// depend on the number of neighbours: a speed in m/s, and 1 - cos of the angle between normals.
+//
+// The new particles are spread over the cylinder that the liquid particle swept in this step (Ihmsen Eq. 10-11).
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void SpawnFoam(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _ActiveCount || !IsLiquid(_SortedPhases[i]))
+        return;
+    float3 v = _SortedVelocities[i].xyz;
+    float speed = length(v);
+    float energy = Ramp(speed, _FoamSpeed);
+    if (energy <= 0.0)
+        return;
+
+    float3 x = _SortedPositions[i].xyz;
+    float normalLength = length(_FluidNormals[i].xyz);
+    float3 outward = -_FluidNormals[i].xyz / max(normalLength, 1e-9);
+    bool crest = normalLength > SURFACE_NORMAL && dot(v, outward) > 0.6 * speed;
+    float weightSum = 0.0;
+    float airSum = 0.0;
+    float curvatureSum = 0.0;
+    uint count = min(_NeighborCounts[i].x, MAX_NEIGHBORS);
+    for (uint k = _NeighborCounts[i].y; k < count; k++)
+    {
+        uint j = _Neighbors[NeighborEntry(i, k)];
+        float3 d = x - _SortedPositions[j].xyz;
+        float r = length(d);
+        if (r >= _KernelRadius || r <= 1e-9 * _KernelRadius || !IsLiquid(_SortedPhases[j]))
+            continue;
+        float w = 1.0 - r / _KernelRadius;
+        float3 relative = v - _SortedVelocities[j].xyz;
+        weightSum += w;
+        // |v_ij| (1 - cos), with the angle between v_ij and x_ij: 0 when separating, 2 |v_ij| when closing in.
+        airSum += w * (length(relative) - dot(relative, d) / r);
+        if (crest && dot(d, outward) > 0.0)
+        {
+            float3 other = _FluidNormals[j].xyz;
+            curvatureSum += w * (1.0 + dot(outward, other) / max(length(other), 1e-9));
+        }
+    }
+    if (weightSum <= 0.0)
+        return;
+
+    uint random = (i * 1973u + 9277u) ^ (_FoamSeed * 26699u);
+    Random(random);
+    float rate = _FoamAirRate * Ramp(airSum / weightSum, _FoamAirSpeed)
+        + _FoamCrestRate * Ramp(curvatureSum / weightSum, _FoamCrestCurvature);
+    uint spawn = min((uint)(rate * energy * _StepDt + Random(random)), min(MAX_SPAWN, _FoamCapacity));
+    if (spawn == 0)
+        return;
+
+    uint first;
+    InterlockedAdd(_FoamSpawned[0], spawn, first);
+    float3 axis = v / speed;
+    float3 side = normalize(cross(axis, abs(axis.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+    float3 up = cross(side, axis);
+    for (uint n = 0; n < spawn; n++)
+    {
+        float distance = _ParticleRadius * sqrt(Random(random));
+        float angle = 6.2831853 * Random(random);
+        float3 offset = distance * (cos(angle) * side + sin(angle) * up);
+        FoamParticle p;
+        p.position = KeepOutOfShapes(x + offset - (Random(random) * _StepDt) * v);
+        p.velocity = v;
+        p.timeLeft = lerp(_FoamLifetime.x, _FoamLifetime.y, Random(random));
+        p.depth = 0.0;
+        _FoamParticles[(first + n) % _FoamCapacity] = p;
+    }
+}
+
+// Spray only feels gravity. In the liquid, a particle is dragged towards the velocity of the liquid around it plus the
+// speed at which bubbles rise. Where the liquid around it lies on average below it by as much as on a flat surface, it
+// has arrived there and rises no further, and above the surface it sinks back. Ihmsen tells foam from bubbles by the
+// number of neighbours; that takes a bubble at a wall or on the floor of a tank for foam, which then stays there.
+//
+// The particles keep out of the shapes, the ground and solid particles, and lose the velocity towards them. Drops that
+// run down a surface are slowed down by it at the same rate as bubbles by the liquid.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void MoveFoam(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _FoamCapacity)
+        return;
+    FoamParticle p = _FoamParticles[id.x];
+    if (!(p.timeLeft > 0.0))
+        return;
+
+    // Solid particles lie on a lattice of spacing 2r: spheres of this radius leave no gaps in it.
+    float solidDistance = 1.75 * _ParticleRadius;
+    uint liquidCount = 0;
+    float weightSum = 0.0;
+    float3 velocitySum = 0.0;
+    float3 offsetSum = 0.0;
+    uint solids[MAX_NEARBY_SOLIDS];
+    uint solidCount = 0;
+    float reach = SolidReach(solidDistance, p.velocity, _StepDt);
+    if (_FoamUseGrid != 0)
+    {
+        int3 cell = CellCoord(p.position, _InvCellSize);
+        uint cells = DistinctBuckets(cell);
+        for (uint c = 0; c < 27; c++)
+        {
+            if ((cells & (1u << c)) == 0)
+                continue;
+            uint bucket = HashCell(cell + CellOffset(c), _TableSize - 1);
+            uint end = _CellStarts[bucket + 1];
+            for (uint k = _CellStarts[bucket]; k < end; k++)
+            {
+                float3 d = _SortedPositions[k].xyz - p.position;
+                float r = length(d);
+                if (r >= _KernelRadius)
+                    continue;
+                int phase = _SortedPhases[k];
+                if (IsLiquid(phase))
+                {
+                    float w = 1.0 - r / _KernelRadius;
+                    liquidCount++;
+                    weightSum += w;
+                    velocitySum += w * _SortedVelocities[k].xyz;
+                    offsetSum += w * d;
+                }
+                else if (!IsFluid(phase))
+                    AddSolid(solids, solidCount, k, p.position, reach);
+            }
+        }
+    }
+
+    if (liquidCount < SPRAY_NEIGHBORS)
+    {
+        p.velocity += _StepDt * _Gravity;
+        p.depth = -1.0;
+    }
+    else
+    {
+        float riseSpeed = length(_FoamRise);
+        float offset = riseSpeed > 0.0
+            ? dot(offsetSum, _FoamRise) / (riseSpeed * weightSum * _KernelRadius)
+            : 0.0;
+        p.depth = clamp((SURFACE_OFFSET + offset) / SURFACE_RANGE, -1.0, 1.0);
+        float3 target = velocitySum / weightSum + p.depth * _FoamRise;
+        p.velocity += _FoamDragBlend * (target - p.velocity);
+        p.depth = max(p.depth, 0.0);
+    }
+
+    float3 free = p.position + _StepDt * p.velocity;
+    float3 kept = KeepOutOfShapes(KeepOutOfSolids(p.position, free, solids, solidCount, solidDistance));
+    float3 correction = kept - free;
+    float correctionLength = length(correction);
+    if (correctionLength > 0.0)
+    {
+        float3 normal = correction / correctionLength;
+        p.velocity -= min(dot(p.velocity, normal), 0.0) * normal;
+        if (p.depth < 0.0)
+            p.velocity *= 1.0 - _FoamDragBlend;
+    }
+    p.position = kept;
+    p.timeLeft -= _StepDt;
+    _FoamParticles[id.x] = p;
+}

@@ -27,6 +27,8 @@ namespace UnifiedSolver
         public const string FluidSurfacePath = "UnifiedSolver/FluidSurface";
         public const string SmokePath = "UnifiedSolver/Smoke";
         public const string SmokeSpritesPath = "UnifiedSolver/SmokeSprites";
+        public const string FoamPath = "UnifiedSolver/Foam";
+        public const string FoamSpritesPath = "UnifiedSolver/FoamSprites";
         public const string GrabPath = "UnifiedSolver/Grab";
 
         public const int ThreadGroupSize = 64;
@@ -216,5 +218,18 @@ namespace UnifiedSolver
         public static readonly int SortedGasStates = Shader.PropertyToID("_SortedGasStates");
         public static readonly int TableSize = Shader.PropertyToID("_TableSize");
         public static readonly int InvCellSize = Shader.PropertyToID("_InvCellSize");
+        public static readonly int FoamParticles = Shader.PropertyToID("_FoamParticles");
+        public static readonly int FoamSpawned = Shader.PropertyToID("_FoamSpawned");
+        public static readonly int FoamCapacity = Shader.PropertyToID("_FoamCapacity");
+        public static readonly int FoamSeed = Shader.PropertyToID("_FoamSeed");
+        public static readonly int FoamUseGrid = Shader.PropertyToID("_FoamUseGrid");
+        public static readonly int FoamAirRate = Shader.PropertyToID("_FoamAirRate");
+        public static readonly int FoamCrestRate = Shader.PropertyToID("_FoamCrestRate");
+        public static readonly int FoamAirSpeed = Shader.PropertyToID("_FoamAirSpeed");
+        public static readonly int FoamCrestCurvature = Shader.PropertyToID("_FoamCrestCurvature");
+        public static readonly int FoamSpeed = Shader.PropertyToID("_FoamSpeed");
+        public static readonly int FoamLifetime = Shader.PropertyToID("_FoamLifetime");
+        public static readonly int FoamDragBlend = Shader.PropertyToID("_FoamDragBlend");
+        public static readonly int FoamRise = Shader.PropertyToID("_FoamRise");
     }
 }

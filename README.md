@@ -40,7 +40,8 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
    - `10_Playground`: everything in one solver, to be dragged about with the mouse: rigid, soft and plastic bodies,
      cloth, a ball, ropes, sand, water with a tap and an overflow, and smoke. Drag with the left button, scroll to
      push away or pull closer. W toggles the wind, P the particles, R rebuilds.
-   - `11_LargeWater`: 65 000 water particles in a basin with piers, floating boxes and a paddle that makes waves.
+   - `11_LargeWater`: 65 000 water particles in a basin with piers, floating boxes and a paddle that makes waves,
+     with spray, foam and bubbles.
      P switches to the particles, R lets the water go again.
    - `12_LargeSmoke`: 41 000 gas and 131 072 smoke particles in a hall with two fires and a shelf. P shows the gas
      particles, R starts again.
@@ -222,6 +223,31 @@ Tips:
   slow motion. For scale: on a MacBook with an M4, a step of 3 × 4 takes about 3 ms for 16 000 water particles and
   12 ms for 65 000, and at 0.02 s there are 20 ms for it and the rendering.
 
+## Spray, foam and bubbles
+
+Liquid can throw spray and make foam where it breaks and traps air (Ihmsen et al. 2012). To switch it on:
+1. Set **Foam → Max Particles** in the solver settings, for example to 65536. It is read when the solver is created.
+2. Add **Unified Solver → Foam Renderer** to the solver.
+
+The particles appear by themselves and have no effect on anything. With little liquid around it a particle is spray and
+flies on its own. Inside the liquid it is a bubble that is carried along and rises, and at the surface it floats as foam.
+
+The solver settings say how much there is and where:
+- **Trapped Air** and **Wave Crests:** how many particles appear where water crashes into water, and on breaking waves.
+- **Closing Speed, Crest Curvature and Speed** are ranges: below the first value there is no foam, from the second on
+  there is most. For more foam in calm water, lower **Speed** first.
+- **Lifetime, Rise Speed and Drag** set how long the particles last and how they move in the liquid.
+
+The renderer's settings are colour, opacity, size and how long the streaks of fast drops are.
+
+Tips:
+- **Pool size:** when the pool is full, new particles replace the oldest, so foam that vanishes too early needs a
+  larger pool.
+- **Small scenes are slow scenes.** The default ranges suit water that moves at 1–2 m/s. A glass of water needs lower
+  ones.
+- **Cost:** in scene 11, a pool of 65 536 adds about 1 ms to a step of 16 ms. Drawing the foam of the calmed scene, about
+  9000 particles, does not show in the frame time.
+
 ## Gases and smoke
 
 A gas is a fluid with **Gas** on in its fluid settings (Flex §7.2). It fills space without a liquid surface, and it
@@ -315,4 +341,6 @@ Assets/unified-solver/
 - Müller, M. et al. (2016). *A Robust Method to Extract the Rotational Part of Deformations*.
 - Akinci, N., Akinci, G. & Teschner, M. (2013). *Versatile Surface Tension and Adhesion for SPH Fluids*.
 - Yu, J. & Turk, G. (2010). *Reconstructing Surfaces of Particle-Based Fluids Using Anisotropic Kernels*.
+- Ihmsen, M., Akinci, N., Akinci, G. & Teschner, M. (2012). *Unified Spray, Foam and Bubbles for Particle-Based
+  Fluids*.
 - van der Laan, W. J., Green, S. & Sainz, M. (2009). *Screen Space Fluid Rendering with Curvature Flow*.

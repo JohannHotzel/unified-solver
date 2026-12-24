@@ -23,6 +23,10 @@ All papers are in [`Assets/unified-solver/Papers/`](Assets/unified-solver/Papers
 | **YuTurk** | `9_Reconstructing Surfaces of Particle-Based Fluids.pdf` | Yu & Turk 2010, *Reconstructing Surfaces of Particle-Based Fluids Using Anisotropic Kernels* |
 | **Laan** | `10_Screen Space Fluid Rendering with Curvature Flow.pdf` | van der Laan, Green & Sainz 2009, *Screen Space Fluid Rendering with Curvature Flow* |
 
+The spray, foam and bubbles follow Ihmsen et al. 2012, *Unified Spray, Foam and Bubbles for Particle-Based Fluids*
+(short name **Ihmsen**), which is not in the folder. They were written from memory of the paper, so its equation
+numbers should be checked once it is there.
+
 ## Design principles
 
 These decisions apply to every phase.
@@ -57,6 +61,7 @@ The list the user confirmed on 2026-12-24, in the order they are worked on. Deta
 | # | Package | State |
 |---|---|---|
 | 1 | **Performance**: find out what limits water and smoke on a MacBook, and make larger scenes possible | done, see [Work package 1](#work-package-1-performance) |
+| – | **Spray, foam and bubbles**, requested in between | done, see [Spray, foam and bubbles](#spray-foam-and-bubbles) |
 | 2 | **Setting up scenes**: previews in the editor of what a scene will look like, and hints about settings that do not fit | open |
 | 3 | **Contact direction** from the start of the substep: walls that end at the ground, thin walls, gas through cloth | open |
 | 4 | **Minimum iterations** as soon as a solver holds fluid | open |
@@ -82,6 +87,9 @@ not block the next one. Details are in the phase sections, and the bounds of fai
   (5 runs each, one each with a particle outside) and at a time step of 0.02 s (3 of 6 runs, against 2 of 6 at
   1/240 s). Open whether the jet is physical (a Worthington jet) or an
   artefact of the solver.
+- **Dam break at 0.02 s with 3 substeps (phase 6)** fails now and then: `DamBreak_ThrowsNoParticles` finds a single
+  particle outside its bounds in 12 of 80 runs. Before the neighbour loops ran in grid order it was 15 of 80, so work
+  package 1 did not cause it.
 - **Smoke and cloth, B6 (phase 8)** fails: the plume pushes the hanging cloth away by 0.7–0.8 cm, against the 2 cm
   required. At a time step of 0.02 s it is 0.1–0.2 cm.
   - The jet's momentum flux at the nozzle is about 0.03 N, a quarter of the cloth's weight (0.12 N).
@@ -149,8 +157,6 @@ not block the next one. Details are in the phase sections, and the bounds of fai
 - **Drains are boxes**, read back once per frame with a fixed budget.
 
 **Gases and smoke (phase 8)**
-- **Spray and foam are missing.** The same marker particles would carry them (Flex §7.2.3, also the foam of Laan
-  §3.4), but Flex takes them from Ihmsen et al. 2012, which is not in the papers folder.
 - **Smoke can flip through cloth folds closer than 4r.** No place there is 2r from both layers, so a marker squeezed
   between them may be pushed through one. In scene B, 3–5 of about 29 000 markers near the cloth crossed it.
 - **Gas tunnels through cloth at high relative speed.** In the second run of scene B, 10 of 506 gas particles
@@ -158,13 +164,18 @@ not block the next one. Details are in the phase sections, and the bounds of fai
   cause as the walls in the solver points above.
 - **Limits of the smoke's projection:**
   - cloth that moves farther than about 4r per step relative to the smoke;
-  - at most 16 solid particles per marker (`DIFFUSE_MAX_SOLIDS`).
+  - at most 16 solid particles per marker (`MAX_NEARBY_SOLIDS`).
 - **Removing gas without smoke needs enough smoke.** Gas that no smoke particle comes within h of during a frame is
   drained, so a low smoke rate thins out the plume.
 - **The vortex strengths grow large:** |ω| up to about 10⁴ /s² in scene B. Eq. 31 has no decay term.
 - **Akinci's curvature term pushes a flat surface's outer layer outwards** (+10 m/s² per γ at h = 4r, see the phase 8
   notes). Gas uses the cohesion term only. Check the sign convention and the scaling, because liquids use the term
   too.
+
+**Spray, foam and bubbles**
+- **Foam is not sorted**, so dense foam in front of dense foam blends in the order of the pool. With one colour this
+  does not show.
+- **Smoke and foam are not sorted against each other.**
 
 **Dragging (follow-up after phase 8)**
 - **A heavy, caught cloth lags behind the mouse:** the sheet of scene 10 trailed by up to 0.8 m while it was pulled off
@@ -1615,6 +1626,53 @@ smoke still keeps up with 50 steps per second, and the water runs about 10 % too
   iterations as water, so sweeping it less often would save up to 1 ms of 7 ms. Left for later.
 - The curvature flow of the water surface: 1.3–2.9 ms per frame for 40 iterations at 2560 × 1440.
 
+### Spray, foam and bubbles
+
+Requested on 2026-12-24. The method is Ihmsen's: particles without mass that the liquid creates and that act on nothing.
+Flex names the same source for its spray and foam (§7.2.3).
+
+**How it works** (`Foam.compute`, `FoamParticleSet`, `FoamSettings`)
+- **Creation**, once per step on the GPU, for every liquid particle. Two measures say how much foam it makes: how fast
+  its neighbours close in on it (trapped air), and how strongly the surface bends where it moves outwards (wave crests).
+  Both count only as far as the particle is fast. New particles are spread along the way it went in the step.
+- **Motion**, by the liquid around the particle, looked up anew in every step:
+  - fewer than 6 liquid particles within h: spray, which only feels gravity;
+  - otherwise it is dragged along by the liquid, and rises if it is below the surface.
+- **Obstacles:** the particles stay out of colliders, the ground and solid particles with the smoke's method, now shared
+  in `DiffuseCommon.hlsl`.
+- **Memory:** a ring on the GPU in which new particles replace the oldest, without any read-back.
+- **Drawing** (`FoamRenderer`): bubbles before the fluid surface, which then refracts and tints them, foam and spray
+  after it. Fast drops become streaks.
+
+**Where it differs from Ihmsen**
+- **Means instead of sums over the neighbours**, so the ranges are a speed in m/s and an angle, and do not change with
+  the number of neighbours.
+- **Bubbles and foam are told apart by where the liquid lies**, not by the number of neighbours. Counting takes a bubble
+  at a wall or on the floor for foam, and it then stays there. Here the centroid of the liquid around the particle says
+  how deep it is: 0.3 h below it on a flat surface, level with it deep inside.
+
+**Tests** (`FoamTests`, bounds set before the first run)
+
+| Test | Result |
+|---|---|
+| A pool at rest makes no foam | 0 particles |
+| Spray flies like a thrown stone until its life is over | passes |
+| Bubbles rise to the surface and stay there | surface at 0.300 m, bubbles at 0.287–0.294 m |
+| Foam of a dam break stays in the tank, at most 1.5 times as fast as the front | about 2300 particles, up to 3.8 m/s |
+| Drops land on a sheet of solid particles and never pass it | closest 1.75 r, as required |
+| A sprite has its size and opacity and is hidden by the scene | passes |
+
+Two faults came to light on the way. New particles could start inside a wall or below the ground, so they are now moved out
+when they are created. And drops at rest sank 0.05 r too deep between solid particles: the search for solids went by the
+drop's velocity before gravity, so it missed the spheres that a drop at rest was about to enter. The smoke had a margin
+for this, and both now use the same `SolidReach`.
+
+**Cost** in `11_LargeWater` with a pool of 65 536: about 1 ms more per step (17.5 instead of 16.3 ms). Drawing about 9000
+living particles at 2560 × 1440 is lost in the noise: frames of 27.0–28.6 ms with them and 27.0–29.0 ms without. With
+more of them alive, right after the dam break, single runs took up to 32 ms; not measured against a run without foam.
+
+**Full suite:** 183 of 187 pass, 1 is skipped, and the 3 that fail are known: pile, ball drop, and smoke and cloth (B6).
+
 ### Phase 9: Polish and extensions
 
 - Particle sleeping (Flex Eq. 14), without the popping seen in phase 2; pre-stabilization (Flex §4.4) only if
@@ -1663,10 +1721,11 @@ Assets/unified-solver/
     Actors/       cloth, rope and body instances, topology, body shapes, procedural meshes, components
     Interaction/  dragging particles, bodies and cloth to a target
     Fluids/       fluid instances and shapes, emitters, drains, kernel constants, gas emitters and heaters,
-                  diffuse particles, components
+                  diffuse particles, foam, components
     Rendering/    particle renderer, cloth and rope mesh drawer, instanced body drawer
       FluidSurface/ fluid surface: anisotropic kernels, screen-space pipeline, URP pass, component
       Smoke/        smoke: sort, shadow map, sprites, URP pass, component
+      Foam/         spray, foam and bubbles: sprites, URP pass, component
     Shaders/      HLSL includes; Resources/UnifiedSolver/ holds the shaders loaded at runtime
     Diagnostics/  debug HUD
   Editor/       editor tooling (UnifiedSolver.EditorTools)

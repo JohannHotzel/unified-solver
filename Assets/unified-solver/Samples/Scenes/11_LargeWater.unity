@@ -691,6 +691,7 @@ GameObject:
   - component: {fileID: 896246269}
   - component: {fileID: 896246268}
   - component: {fileID: 896246267}
+  - component: {fileID: 896246271}
   m_Layer: 0
   m_Name: Solver
   m_TagString: Untagged
@@ -740,6 +741,16 @@ MonoBehaviour:
     gasDrag: 50
     gasTurbulence: 0
     gasCohesion: 0
+    foam:
+      maxParticles: 65536
+      trappedAir: 60
+      waveCrests: 60
+      closingSpeed: {x: 0.3, y: 1.5}
+      crestCurvature: {x: 0.15, y: 0.5}
+      speed: {x: 0.6, y: 2}
+      lifetime: {x: 1, y: 3}
+      riseSpeed: 0.4
+      drag: 20
   autoSimulate: 1
 --- !u!114 &896246267
 MonoBehaviour:
@@ -833,6 +844,23 @@ Transform:
   - {fileID: 1899936274}
   m_Father: {fileID: 0}
   m_LocalEulerAnglesHint: {x: 0, y: 0, z: 0}
+--- !u!114 &896246271
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 896246265}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: 45c160fe9de414c299d06f7d319869ee, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Rendering.FoamRenderer
+  appearance:
+    color: {r: 1, g: 1, b: 1, a: 1}
+    opacity: 0.6
+    size: 0.25
+    streak: 0.008
 --- !u!1 &1055670019
 GameObject:
   m_ObjectHideFlags: 0
