@@ -150,6 +150,11 @@ not block the next one. Details are in the phase sections, and the bounds of fai
   notes). Gas uses the cohesion term only. Check the sign convention and the scaling, because liquids use the term
   too.
 
+**Dragging (follow-up after phase 8)**
+- **A heavy, caught cloth lags behind the mouse:** the sheet of scene 10 trailed by up to 0.8 m while it was pulled off
+  the statue, 0.12 m when free. The force that a patch can pass on is limited by its own mass per substep.
+- **Soft bodies caught on a collider** snap free at up to about 12 m/s (50 m/s at a compliance of 1e-3 s²).
+
 **Rendering (phases 7 and 8)**
 - **The refraction fallback** at objects in the fluid.
 - **Only the front surface is shaded:** fluid behind it shows only through refraction, a limit of screen-space
@@ -1526,6 +1531,30 @@ No NaN and no errors in any scene.
   floating balls, both open points, were not repeated at 0.02 s.
 - **Defaults** of `SolverSettings`: 0.02 s and 10 substeps (1/60 s and 8 before).
 
+### Follow-up after phase 8: playground scene and dragging with the mouse
+
+Requested on 2026-12-24: one scene where all systems meet, at 0.02 s, with bodies and cloth dragged by the mouse.
+
+- **Scene `10_Playground`:** one solver with about 10 000 particles (r = 2.5 cm), 11 000 distance constraints and 32 768
+  smoke particles. It holds everything the phases built so far.
+- **The hand is an external force** (`Grab.compute`), applied once per substep after the prediction, not a kinematic
+  particle: pinned particles are infinitely strong and overstretch what they pull (see the notes on the water balloon).
+  - The held point gets a velocity towards the target. The impulse for it is bounded by mass × `maxAcceleration`.
+  - A rigid body meets the impulse with its mass and inertia at the held point, and all its particles move rigidly.
+  - Cloth, ropes and soft bodies are held at a patch, loose particles as a handful with strong internal damping.
+- **6 × 4.** At 10 × 4 a step took 20 ms, the whole budget of 50 steps per second; at 6 × 4 it takes 9 ms (in the
+  editor, with other editors running).
+- **Stress test in play mode** at 6 × 4: every kind of object was picked up, whirled at 3 m/s, plunged into the tub and
+  the statue's way, shaken at 4 Hz and let go. No NaN. Held bodies stayed below 13 m/s, the sheet below 17 m/s, water
+  below 7 m/s. The largest speeds are single particles of cloth and soft bodies coming free of an obstacle.
+- **Compliance of soft bodies:** 1e-3 s² was too soft for this. Pulled past the statue, single particles of the plastic
+  bunny reached 46–53 m/s, with a weaker hand too. The scene uses 1e-4 (soft) and 5e-5 (plastic).
+- **Bug fixed: hidden particles cast shadows.** The particle renderer collapses filtered and hidden particles to a
+  point, but the shadow bias moved the vertices apart again along their normals. Gas cast blotches on the curtain, and
+  cloth shadowed itself with a fine pattern. Hidden particles now have no normal.
+- **Test results:** 176 passed, 1 skipped, 4 failed. The new `GrabTests` pass. The failures are open points from before:
+  the ring pile, the buoyancy test, the ball drop and B6 of the smoke and cloth scene.
+
 ### Phase 9: Polish and extensions
 
 - Particle sleeping (Flex Eq. 14), without the popping seen in phase 2; pre-stabilization (Flex §4.4) only if
@@ -1572,6 +1601,7 @@ Assets/unified-solver/
     Particles/    particle state, phase, slot allocator
     Constraints/  constraint types and their GPU storage
     Actors/       cloth, rope and body instances, topology, body shapes, procedural meshes, components
+    Interaction/  dragging particles, bodies and cloth to a target
     Fluids/       fluid instances and shapes, emitters, drains, kernel constants, gas emitters and heaters,
                   diffuse particles, components
     Rendering/    particle renderer, cloth and rope mesh drawer, instanced body drawer

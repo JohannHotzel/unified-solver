@@ -102,6 +102,7 @@ namespace UnifiedSolver
         readonly bool[] needsSmoke;             // gas with the needs-smoke flag, as last written
         int needsSmokeCount;
         readonly DrainSet drains = new();
+        readonly ParticleGrab grab;
         readonly int[] writeEpochs;             // drain epoch at the last write of each slot, see ProcessDrained
         readonly List<int> drainedSlots = new();
         float fluidConstantsRadius = -1f;       // particle radius the fluid constants below were computed for
@@ -201,6 +202,7 @@ namespace UnifiedSolver
             gasSmoke = CreateBuffer(capacity, sizeof(uint), "GasSmoke");
             diffuse = new DiffuseParticleSet(settings.maxDiffuseParticles);
             grid = new NeighborGrid(capacity);
+            grab = new ParticleGrab();
 
             // GPU memory starts undefined. Clear what kernels may read before a particle is written.
             var zeros4 = new Vector4[capacity];
@@ -373,6 +375,8 @@ namespace UnifiedSolver
             allocator.Free(slots);
             foreach (int slot in slots)
             {
+                if (grab.Holds(slot))
+                    grab.End();
                 kinematic[slot] = false;
                 writeEpochs[slot] = drains.Epoch;
                 if (fluid[slot])
@@ -504,6 +508,8 @@ namespace UnifiedSolver
         {
             ThrowIfDisposed();
             shapeMatching.Remove(body);
+            if (grab.HoldsBody(body))
+                grab.End();
         }
 
         public bool ContainsShapeMatching(int body)
@@ -792,6 +798,180 @@ namespace UnifiedSolver
         }
 
         /// <summary>
+        /// Finds the particle a ray hits first, in solver space. Solids are preferred: fluid is only picked where no
+        /// solid lies behind it, and gas never. Particles count as spheres slightly larger than their radius, so the
+        /// gaps between the particles of a cloth close. Reads the particles back from the GPU: call it on a click, not
+        /// every frame.
+        /// </summary>
+        public bool TryPickParticle(Ray ray, out int slot, out Vector3 position)
+        {
+            ThrowIfDisposed();
+            const float PickRadiusFactor = 1.3f;
+            float radius = PickRadiusFactor * settings.particleRadius;
+            (Vector4[] x, int[] phase) = ReadPositionsAndPhases();
+            slot = -1;
+            position = default;
+            float nearest = float.PositiveInfinity;
+            bool nearestIsFluid = true;
+            Vector3 direction = ray.direction;
+            for (int i = 0; i < x.Length; i++)
+            {
+                if (!allocator.IsAllocated(i) || x[i].w <= 0f || gas[i])
+                    continue;
+                bool isFluid = (phase[i] & ParticlePhase.Fluid) != 0;
+                if (isFluid && !nearestIsFluid)
+                    continue;
+                Vector3 offset = (Vector3)x[i] - ray.origin;
+                float along = Vector3.Dot(offset, direction);
+                float half = radius * radius - (offset - along * direction).sqrMagnitude;
+                if (half < 0f || along < 0f)
+                    continue;
+                float distance = along - Mathf.Sqrt(half);
+                if (distance >= nearest && isFluid == nearestIsFluid)
+                    continue;
+                nearest = distance;
+                nearestIsFluid = isFluid;
+                slot = i;
+                position = x[i];
+            }
+            return slot >= 0;
+        }
+
+        /// <summary>
+        /// Holds what the particle in <paramref name="slot"/> belongs to and drags it towards <see cref="GrabTarget"/>
+        /// until <see cref="ReleaseGrab"/>: a rigid body as a whole at that particle; cloth and ropes at the particles
+        /// around it, soft bodies at a third of them; of loose particles (sand, fluid) a handful. The force is limited
+        /// by the mass of the held object, see <see cref="GrabSettings"/>. Returns the held point, which is also the
+        /// first target. One thing is held at a time; it is let go when one of its held particles is freed. Kinematic
+        /// particles cannot be held. Reads the particles back from the GPU.
+        /// </summary>
+        public Vector3 Grab(int slot, GrabSettings grabSettings)
+        {
+            ThrowIfDisposed();
+            if ((uint)slot >= (uint)ParticleCapacity || !allocator.IsAllocated(slot))
+                throw new ArgumentException($"slot {slot} is not allocated", nameof(slot));
+            (Vector4[] x, int[] phase) = ReadPositionsAndPhases();
+            if (x[slot].w <= 0f)
+                throw new ArgumentException($"particle {slot} is kinematic", nameof(slot));
+            grabSettings.Validate();
+
+            int body = shapeMatching.BodyOf(slot);
+            var held = new List<int> { slot };
+            double mass = 0.0;
+            float damping = grabSettings.damping;
+            int anchors = 1;
+            bool rigid = body >= 0 && !shapeMatching.GetProperties(body).IsSoft;
+            if (rigid)
+            {
+                foreach (int s in shapeMatching.GetSlots(body))
+                {
+                    mass += 1.0 / x[s].w;
+                    if (s != slot)
+                        held.Add(s);
+                }
+            }
+            else
+            {
+                float patch = grabSettings.patchRadius * settings.particleRadius;
+                IEnumerable<int> candidates;
+                if (body >= 0)
+                {
+                    int[] bodySlots = shapeMatching.GetSlots(body);
+                    foreach (int s in bodySlots)
+                        mass += 1.0 / x[s].w;
+                    candidates = bodySlots;
+                    // The patch hangs on the body by the springs of its own particles. Pulling the body at the
+                    // acceleration a, the share f of its particles is drawn out of it by about a compliance / f, 0.5 m
+                    // for a tenth of the body at 50 m/s² and 1e-3 s². A third still stretches visibly.
+                    float[] distances = Array.ConvertAll(bodySlots, s => Vector3.Distance(x[s], x[slot]));
+                    Array.Sort(distances);
+                    patch = Mathf.Max(patch, distances[(distances.Length - 1) / 3]);
+                }
+                else
+                {
+                    int[] roots = distanceConstraints.ConnectedComponents(kinematic);
+                    var connected = new List<int>();
+                    var sizes = new int[roots.Length];
+                    for (int s = 0; s < roots.Length; s++)
+                    {
+                        sizes[roots[s]]++;
+                        if (roots[s] == roots[slot])
+                        {
+                            connected.Add(s);
+                            mass += 1.0 / x[s].w;
+                        }
+                    }
+                    if (connected.Count == 1)
+                    {
+                        // Loose particles of the same kind around it.
+                        patch = grabSettings.handfulRadius * settings.particleRadius;
+                        damping = grabSettings.handfulDamping;
+                        for (int s = 0; s < roots.Length; s++)
+                        {
+                            if (s != slot && phase[s] == phase[slot] && x[s].w > 0f && sizes[roots[s]] == 1 &&
+                                allocator.IsAllocated(s) && shapeMatching.BodyOf(s) < 0 &&
+                                Vector3.Distance(x[s], x[slot]) <= patch)
+                            {
+                                connected.Add(s);
+                                mass += 1.0 / x[s].w;
+                            }
+                        }
+                    }
+                    candidates = connected;
+                }
+                foreach (int s in candidates)
+                {
+                    if (s != slot && Vector3.Distance(x[s], x[slot]) <= patch)
+                        held.Add(s);
+                }
+                anchors = held.Count;
+            }
+
+            var point = Vector3.zero;
+            float anchorMass = 0f;
+            for (int i = 0; i < anchors; i++)
+            {
+                float m = 1f / x[held[i]].w;
+                point += m * ((Vector3)x[held[i]] - (Vector3)x[slot]);
+                anchorMass += m;
+            }
+            point = (Vector3)x[slot] + point / anchorMass;
+            grab.Begin(held.ToArray(), anchors, rigid ? body : -1, point,
+                (float)(mass * grabSettings.maxAcceleration), damping, grabSettings);
+            return point;
+        }
+
+        /// <summary>Whether something is held, see <see cref="Grab"/>.</summary>
+        public bool IsGrabbing => grab.Active;
+
+        /// <summary>
+        /// Where the held point is dragged, in solver space. The target moves evenly from its last value to this one
+        /// over the next simulated frame.
+        /// </summary>
+        public Vector3 GrabTarget
+        {
+            get => grab.Target;
+            set
+            {
+                if (!IsFinite(value))
+                    throw new ArgumentException("the target must be finite", nameof(value));
+                grab.Target = value;
+            }
+        }
+
+        /// <summary>Lets go of what <see cref="Grab"/> holds. It keeps its velocity.</summary>
+        public void ReleaseGrab() => grab.End();
+
+        (Vector4[] positions, int[] phases) ReadPositionsAndPhases()
+        {
+            var x = new Vector4[ParticleCapacity];
+            var phase = new int[ParticleCapacity];
+            positions.GetData(x);
+            phases.GetData(phase);
+            return (x, phase);
+        }
+
+        /// <summary>
         /// Waits for the read back of all drained particles so far and raises <see cref="ParticlesDrained"/>.
         /// Simulate does this without waiting; tests call it to be exact.
         /// </summary>
@@ -882,6 +1062,7 @@ namespace UnifiedSolver
             shapeMatching.Dispose();
             grid.Dispose();
             colliders.Dispose();
+            grab.Dispose();
         }
 
         void Execute(int steps)
@@ -921,6 +1102,8 @@ namespace UnifiedSolver
                 distanceConstraints.RequestBrokenReadback();
             if (drain)
                 drains.RequestReadback();
+            if (steps > 0)
+                grab.EndFrame();
             stopwatch.Stop();
 
             stats.StepsLastFrame = steps;
@@ -941,6 +1124,7 @@ namespace UnifiedSolver
             recorded |= shapeMatching.RecordUpload(cmd);
             recorded |= diffuse.RecordUpload(cmd, fluidKernels, writeDiffuseKernel);
             heaters.RecordUpload(cmd);
+            grab.RecordUpload(cmd);
 
             if (restPositionsDirty)
             {
@@ -1043,6 +1227,9 @@ namespace UnifiedSolver
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.BodyDeviations, shapeMatching.Deviations);
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.BodyStates, shapeMatching.States);
             cmd.SetComputeBufferParam(m, shapeMatchKernel, ShaderIds.BodyContacts, shapeMatching.BodyContacts);
+
+            if (grab.Active)
+                grab.Bind(cmd, positions, prevPositions, predicted, velocities, shapeMatching.States);
         }
 
         void BindFluidBuffers(CommandBuffer cmd, int kernel)
@@ -1306,7 +1493,7 @@ namespace UnifiedSolver
 
         // One step follows Flex Alg. 1 combined with Small Steps Alg. 1:
         //   collision detection once at the predicted positions (neighbour lists and contacts with a margin, reused by
-        //   all substeps), then per substep: predict → iterations × constraint groups (distance constraints:
+        //   all substeps), then per substep: predict (and the force of Grab) → iterations × constraint groups (distance constraints:
         //   Gauss-Seidel over graph colours; volumes; contacts: Jacobi, averaged, SOR; colliders; ground; shape
         //   matching) → update velocities.
         // stepIndex of stepCount: the position of this step in the frame, for the motion of kinematic shapes.
@@ -1412,6 +1599,8 @@ namespace UnifiedSolver
                     cmd.DispatchCompute(particleKernels, predictKernel, particleGroups, 1, 1);
 
                     int substepInFrame = stepIndex * settings.substeps + substep;
+                    if (grab.Active)
+                        grab.RecordSubstep(cmd, (substepInFrame + 1) / substepsInFrame, h);
                     cmd.SetComputeFloatParam(colliderKernels, ShaderIds.ColliderT0, substepInFrame / substepsInFrame);
                     cmd.SetComputeFloatParam(colliderKernels, ShaderIds.ColliderT1,
                         (substepInFrame + 1) / substepsInFrame);

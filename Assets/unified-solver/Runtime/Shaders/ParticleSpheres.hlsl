@@ -60,7 +60,9 @@ SphereVertex GetSphereVertex(Attributes input)
 
     SphereVertex v;
     v.positionWS = mul(_SolverToWorld, float4(positionSolver, 1.0)).xyz;
-    v.normalWS = normalize(mul((float3x3)_SolverToWorld, input.normalOS));
+    // No normal either: the shadow bias moves vertices along it, which would open the point up to a small sphere that
+    // casts a shadow.
+    v.normalWS = hidden ? 0.0 : normalize(mul((float3x3)_SolverToWorld, input.normalOS));
 
     half3 baseColor = fluid ? _FluidColor.rgb : _BaseColor.rgb;
     half3 color = _ColorByGroup > 0.5 ? GroupColor(phase) * baseColor : baseColor;

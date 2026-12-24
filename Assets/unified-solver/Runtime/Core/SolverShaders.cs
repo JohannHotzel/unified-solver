@@ -27,6 +27,7 @@ namespace UnifiedSolver
         public const string FluidSurfacePath = "UnifiedSolver/FluidSurface";
         public const string SmokePath = "UnifiedSolver/Smoke";
         public const string SmokeSpritesPath = "UnifiedSolver/SmokeSprites";
+        public const string GrabPath = "UnifiedSolver/Grab";
 
         public const int ThreadGroupSize = 64;
 
@@ -68,6 +69,17 @@ namespace UnifiedSolver
         public static readonly int StepDt = Shader.PropertyToID("_StepDt");
         public static readonly int StepVelocityFactor = Shader.PropertyToID("_StepVelocityFactor");
         public static readonly int StepGravityFactor = Shader.PropertyToID("_StepGravityFactor");
+        public static readonly int GrabSlots = Shader.PropertyToID("_GrabSlots");
+        public static readonly int GrabResult = Shader.PropertyToID("_GrabResult");
+        public static readonly int GrabCount = Shader.PropertyToID("_GrabCount");
+        public static readonly int GrabAnchorCount = Shader.PropertyToID("_GrabAnchorCount");
+        public static readonly int GrabBody = Shader.PropertyToID("_GrabBody");
+        public static readonly int GrabTarget = Shader.PropertyToID("_GrabTarget");
+        public static readonly int GrabMaxForce = Shader.PropertyToID("_GrabMaxForce");
+        public static readonly int GrabMaxSpeed = Shader.PropertyToID("_GrabMaxSpeed");
+        public static readonly int GrabMaxAcceleration = Shader.PropertyToID("_GrabMaxAcceleration");
+        public static readonly int GrabResponseTime = Shader.PropertyToID("_GrabResponseTime");
+        public static readonly int GrabDampingBlend = Shader.PropertyToID("_GrabDampingBlend");
         public static readonly int Relaxation = Shader.PropertyToID("_Relaxation");
         public static readonly int ParticleRadius = Shader.PropertyToID("_ParticleRadius");
         public static readonly int GroundPlane = Shader.PropertyToID("_GroundPlane");

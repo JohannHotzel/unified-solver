@@ -105,6 +105,42 @@ namespace UnifiedSolver
         /// <summary>The colouring has to be redone, for example because a particle became kinematic.</summary>
         public void MarkColoringDirty() => coloringDirty = true;
 
+        /// <summary>
+        /// Groups the particles that are joined by constraints: returns a representative slot per particle slot, equal
+        /// for two particles if a chain of constraints between dynamic particles connects them. A particle without
+        /// constraints, and every kinematic one, represents itself.
+        /// </summary>
+        public int[] ConnectedComponents(bool[] kinematic)
+        {
+            var root = new int[particleCapacity];
+            for (int i = 0; i < root.Length; i++)
+                root[i] = i;
+            for (int i = 0; i < highWaterMark; i++)
+            {
+                int a = constraints[i].particleA;
+                int b = constraints[i].particleB;
+                if (a < 0 || kinematic[a] || kinematic[b])
+                    continue;
+                a = Find(root, a);
+                b = Find(root, b);
+                if (a != b)
+                    root[b] = a;
+            }
+            for (int i = 0; i < root.Length; i++)
+                root[i] = Find(root, i);
+            return root;
+        }
+
+        static int Find(int[] root, int i)
+        {
+            while (root[i] != i)
+            {
+                root[i] = root[root[i]];
+                i = root[i];
+            }
+            return i;
+        }
+
         /// <summary>Raised on the CPU once broken constraints have been read back and removed.</summary>
         public event Action<IReadOnlyList<int>> Broken;
 

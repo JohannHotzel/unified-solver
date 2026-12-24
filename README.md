@@ -37,6 +37,9 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
      under the ceiling (Flex Fig. 14/15). P shows the gas particles, R starts again.
    - `09_SmokeAndCloth`: a jet of hot gas from a pipe and a cloth that swings down through it and knocks over a
      tower of cubes (Flex Fig. 16). P shows the gas particles, R starts again.
+   - `10_Playground`: everything in one solver, to be dragged about with the mouse: rigid, soft and plastic bodies,
+     cloth, a ball, ropes, sand, water with a tap and an overflow, and smoke. Drag with the left button, scroll to
+     push away or pull closer. W toggles the wind, P the particles, R rebuilds.
    All samples run at a time step of 0.02 s, see [Time step](#time-step).
 3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
    `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
@@ -80,6 +83,7 @@ depends on what is in it. These settings are stable at 0.02 s:
 | Water | 3 × 4 | 07 |
 | Gas and smoke | 3 × 4 | 08 |
 | Gas with cloth and bodies | 3 × 6 | 09 |
+| Everything together | 6 × 4 | 10 |
 
 The default of 10 × 1 suits chains, not fluids: with a single iteration they blow apart. Rendering shows the last step
 without interpolating between steps, so on a 60 Hz display about every sixth frame repeats the previous one.
@@ -253,6 +257,27 @@ Tips:
   a closed room.
 - **Drag stops jets.** Flex's drag of 50/s stops a jet of 1.5 m/s within about 0.3 m. Lower it for jets that should
   travel further.
+
+## Dragging with the mouse
+
+`SolverCore.Grab` holds something and drags it to `GrabTarget` until `ReleaseGrab`; `TryPickParticle` finds what a ray
+hits. For mouse control, add the sample's `MouseGrabber` component to a scene and assign the solver:
+
+```csharp
+if (core.TryPickParticle(ray, out int slot, out _))
+{
+    Vector3 heldPoint = core.Grab(slot, GrabSettings.Default);
+    core.GrabTarget = heldPoint + Vector3.up;   // set it again whenever the target moves
+}
+```
+
+- **What is held:** a rigid body as a whole at the picked point, so it swings from the hand; cloth and ropes at a patch
+  around it; a third of a soft body; of sand or water a handful. Smoke and pinned particles cannot be held.
+- **The force is bounded** by the mass of the held object (`GrabSettings.maxAcceleration`), so pinned or trapped things
+  give way instead of being torn through the obstacle. The speed is bounded too.
+- **Very soft bodies snap:** dragged past an obstacle, a bunny with a compliance of 1e-3 s² got caught, and single
+  particles sprang back at up to 50 m/s. At 1e-4 and below it stayed around 10 m/s.
+- `TryPickParticle` and `Grab` read the particles back from the GPU: call them on a click, not every frame.
 
 ## Colliders
 

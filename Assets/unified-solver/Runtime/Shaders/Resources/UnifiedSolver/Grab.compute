@@ -1,0 +1,137 @@
+// A hand that drags particles to a target, for example with the mouse (SolverCore.Grab). It runs in every substep
+// right after Predict, as an external force: it changes the predicted velocities and positions, and the constraints
+// that follow react to it.
+//
+// GrabSolve finds the impulse J that gives the held point the velocity
+//     u* = d / |d| min(|d| / tau, sqrt(2 a |d|), v_max),    d = target - held point,
+// towards the target, bounded by the hand's force: |J| <= F h. The held point is the mean of the anchor particles.
+// A rigid body is held at one particle and meets J with its mass and inertia at that point, like the joint of a rigid
+// body solver, so it moves and turns as a whole and shape matching has nothing to correct. Everything else (cloth,
+// ropes, soft bodies, loose particles) is held at a patch of particles that J accelerates together; the constraints
+// pull the rest along.
+//
+// GrabApply hands J to the particles and damps their motion relative to the held point: a held body stops swinging
+// after a while, and a handful of loose particles stays together.
+
+#pragma kernel GrabSolve
+#pragma kernel GrabApply
+
+#include "../../SolverCommon.hlsl"
+#include "../../Bodies.hlsl"
+
+RWStructuredBuffer<float4> _Positions;
+RWStructuredBuffer<float4> _Predicted;
+RWStructuredBuffer<float4> _Velocities;
+StructuredBuffer<float4> _PrevPositions;    // positions at the start of the substep, where the body states belong to
+StructuredBuffer<float4> _BodyStates;
+
+StructuredBuffer<uint> _GrabSlots;          // moved particles, the anchors first
+RWStructuredBuffer<float4> _GrabResult;     // 0: velocity change, 1: angular velocity change, 2: held velocity
+uint _GrabCount;
+uint _GrabAnchorCount;
+int _GrabBody;                              // body id of a rigid body, -1 otherwise
+float3 _GrabTarget;
+float _GrabMaxForce;                        // F
+float _GrabMaxSpeed;                        // v_max
+float _GrabMaxAcceleration;                 // a
+float _GrabResponseTime;                    // tau
+float _GrabDampingBlend;                    // 1 - e^(-damping h)
+float _SubstepDt;
+
+float3 InverseInertiaMul(uint base, float3 t)
+{
+    float3 d = _BodyStates[base + BODY_INERTIA].xyz;
+    float3 o = _BodyStates[base + BODY_INERTIA_OFF].xyz;
+    return float3(d.x * t.x + o.x * t.y + o.y * t.z, o.x * t.x + d.y * t.y + o.z * t.z,
+        o.y * t.x + o.z * t.y + d.z * t.z);
+}
+
+[numthreads(1, 1, 1)]
+void GrabSolve(uint3 id : SV_DispatchThreadID)
+{
+    // Kinematic particles are not held; drained fluid is parked as such far away.
+    float mass = 0.0;
+    float3 held = 0.0;
+    float3 velocity = 0.0;
+    for (uint i = 0; i < _GrabAnchorCount; i++)
+    {
+        uint slot = _GrabSlots[i];
+        float4 x = _PrevPositions[slot];
+        if (x.w <= 0.0)
+            continue;
+        mass += 1.0 / x.w;
+        held += (x.xyz - _GrabTarget) / x.w;    // relative to the target: small numbers
+        velocity += _Velocities[slot].xyz / x.w;
+    }
+
+    float3 linearChange = 0.0;
+    float3 angularChange = 0.0;
+    if (mass > 0.0)
+    {
+        float3 d = -held / mass;
+        velocity /= mass;
+        float distance = length(d);
+        float speed = min(min(distance / _GrabResponseTime, sqrt(2.0 * _GrabMaxAcceleration * distance)),
+            _GrabMaxSpeed);
+        float3 change = (distance > 0.0 ? d * (speed / distance) : 0.0) - velocity;
+
+        float maxImpulse = _GrabMaxForce * _SubstepDt;
+        if (_GrabBody < 0)
+        {
+            float3 impulse = change * mass;
+            impulse *= min(1.0, maxImpulse / max(length(impulse), 1e-20));
+            linearChange = impulse / mass;
+        }
+        else
+        {
+            // Velocity of the held point per impulse: K = 1/M + [a]x^T I^-1 [a]x, a the arm from the centre of mass.
+            // Scaled by M, so its entries are of order one.
+            uint base = (uint)_GrabBody * BODY_STATE_STRIDE;
+            float inverseMass = _BodyStates[base + BODY_INERTIA].w;
+            float3 arm = (_GrabTarget - d) - _BodyStates[base + BODY_CENTER].xyz;
+            float3 k0 = cross(InverseInertiaMul(base, cross(arm, float3(1, 0, 0))), arm) / inverseMass;
+            float3 k1 = cross(InverseInertiaMul(base, cross(arm, float3(0, 1, 0))), arm) / inverseMass;
+            float3 k2 = cross(InverseInertiaMul(base, cross(arm, float3(0, 0, 1))), arm) / inverseMass;
+            k0.x += 1.0;
+            k1.y += 1.0;
+            k2.z += 1.0;
+            // K is symmetric and positive definite: Cramer's rule.
+            float3 c12 = cross(k1, k2);
+            float3 solved = float3(dot(change, c12), dot(change, cross(k2, k0)), dot(change, cross(k0, k1)))
+                / dot(k0, c12);
+            float3 impulse = solved / inverseMass;
+            impulse *= min(1.0, maxImpulse / max(length(impulse), 1e-20));
+            linearChange = impulse * inverseMass;
+            angularChange = InverseInertiaMul(base, cross(arm, impulse));
+        }
+    }
+
+    _GrabResult[0] = float4(linearChange, 0.0);
+    _GrabResult[1] = float4(angularChange, 0.0);
+    _GrabResult[2] = float4(velocity, mass);
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void GrabApply(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _GrabCount || _GrabResult[2].w <= 0.0)
+        return;
+
+    uint slot = _GrabSlots[id.x];
+    float4 x = _Positions[slot];
+    if (x.w <= 0.0)
+        return;
+
+    float3 v = _Velocities[slot].xyz;
+    float3 change = _GrabResult[0].xyz - _GrabDampingBlend * (v - _GrabResult[2].xyz);
+    if (_GrabBody >= 0)
+    {
+        float3 center = _BodyStates[(uint)_GrabBody * BODY_STATE_STRIDE + BODY_CENTER].xyz;
+        change += cross(_GrabResult[1].xyz, _PrevPositions[slot].xyz - center);
+    }
+    // As in Predict: the velocity update needs the predicted position and velocity to belong together.
+    x.xyz += change * _SubstepDt;
+    _Positions[slot] = x;
+    _Predicted[slot] = x;
+    _Velocities[slot] = float4(v + change, 0.0);
+}

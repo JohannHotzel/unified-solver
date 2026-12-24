@@ -22,6 +22,10 @@ namespace UnifiedSolver.Diagnostics
 
         float frameSeconds;   // frame time, smoothed over about 20 frames
 
+        /// <summary>Whether a point in screen coordinates (origin at the bottom left) lies on the open window.</summary>
+        public bool Contains(Vector2 screenPoint) =>
+            visible && windowRect.Contains(new Vector2(screenPoint.x, Screen.height - screenPoint.y));
+
         void Reset() => solver = GetComponent<Solver>();
 
         void Update()

@@ -19,6 +19,9 @@ namespace UnifiedSolver.Samples
         public float zoomSpeed = 200.0f;
 
 
+        /// <summary>Off while the scroll wheel does something else, for example in <see cref="MouseGrabber"/>.</summary>
+        public bool ZoomEnabled { get; set; } = true;
+
         float yaw;
         float pitch;
 
@@ -62,7 +65,7 @@ namespace UnifiedSolver.Samples
 
             //  ZOOM (SCROLL)
             float scroll = Mouse.current.scroll.ReadValue().y;
-            if (Mathf.Abs(scroll) > 0.01f)
+            if (ZoomEnabled && Mathf.Abs(scroll) > 0.01f)
             {
                 cam.transform.position += cam.transform.forward * (scroll * zoomSpeed * Time.deltaTime);
             }

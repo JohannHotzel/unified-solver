@@ -275,6 +275,9 @@ namespace UnifiedSolver
 
         public int[] GetSlots(int id) => Get(id).slots;
 
+        /// <summary>Id of the body a particle belongs to, or -1.</summary>
+        public int BodyOf(int slot) => particleBodies[slot] - 1;
+
         /// <summary>Reads the state of a body back from the GPU. Synchronous: for tests and tools.</summary>
         public BodyState ReadState(int id)
         {
