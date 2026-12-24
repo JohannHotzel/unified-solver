@@ -1,20 +1,32 @@
 // Neighbour search with a sorted hash grid (Flex §9), run once per step on the positions predicted for its end
 // (PredictStep in Particles.compute).
+//
 // Counting sort: ClearCells -> HashParticles (bucket and rank per particle, counts per bucket) -> exclusive scan of
-// the counts (GpuScan) -> ScatterSorted. BuildNeighbors then stores, per particle, every particle within
-// _SearchRadius that it may interact with, and for pairs with a fluid particle every one within _FluidSearchRadius
-// (the fluid kernel radius plus margin), so the density and the fluid forces see the whole kernel. Cells are as
-// large as the larger radius. All substeps of the step reuse these lists (Small Steps §4.2).
+// the counts (GpuScan) -> ScatterSorted. The result is the grid order: _SortedSlots[i] is the slot of the i-th particle
+// ordered by cell, and i is its sorted index.
+//
+// Everything that loops over neighbours works with sorted indices and on copies of the particle data in grid order
+// (GatherVectors, GatherInts: _SortedPositions, _SortedPhases and those of SolverCore). Neighbours are then neighbours in
+// memory as well. Read through the slots instead, stirred water of 65000 particles took twice as long per step as
+// the same water in its initial lattice order: nearly every neighbour was a cache miss. A kernel reads the
+// copies and writes the particles themselves, so it also sees all of them as they were before it started (Jacobi).
+//
+// BuildNeighbors stores, per particle, every particle within _SearchRadius that it may interact with, and for pairs
+// with a fluid particle every one within _FluidSearchRadius (the fluid kernel radius plus margin), so the density and
+// the fluid forces see the whole kernel. Cells are as large as the larger radius. The solid neighbours come first in
+// a list, then the fluid ones: contacts of a fluid particle only visit the solid part, and the density needs no
+// look at the phases. All substeps of the step reuse these lists (Small Steps §4.2).
 
 #pragma kernel ClearCells
 #pragma kernel HashParticles
 #pragma kernel ScatterSorted
+#pragma kernel GatherVectors
+#pragma kernel GatherInts
 #pragma kernel BuildNeighbors
 
 #include "../../SolverCommon.hlsl"
 
 StructuredBuffer<float4> _Positions;      // xyz position, w inverse mass
-StructuredBuffer<int> _Phases;
 StructuredBuffer<float4> _RestPositions;  // xyz rest position, w 1 if set
 StructuredBuffer<uint> _ActiveSlots;
 uint _ActiveCount;
@@ -25,8 +37,15 @@ RWStructuredBuffer<uint> _CellStarts;
 RWStructuredBuffer<uint> _ParticleCells;  // per active index: bucket
 RWStructuredBuffer<uint> _ParticleRanks;  // per active index: position inside the bucket
 RWStructuredBuffer<uint> _SortedSlots;    // slots ordered by bucket
-RWStructuredBuffer<uint> _Neighbors;      // MAX_NEIGHBORS slots per particle slot
-RWStructuredBuffer<uint> _NeighborCounts; // per particle slot
+RWStructuredBuffer<uint> _Neighbors;      // sorted indices, solids first; see NeighborEntry
+RWStructuredBuffer<uint2> _NeighborCounts; // per sorted index: x all neighbours, y the solid ones among them
+
+StructuredBuffer<float4> _SortedPositions; // copies in grid order
+StructuredBuffer<int> _SortedPhases;
+StructuredBuffer<float4> _GatherSource;    // per slot
+RWStructuredBuffer<float4> _GatherTarget;  // per sorted index
+StructuredBuffer<int> _GatherIntSource;
+RWStructuredBuffer<int> _GatherIntTarget;
 
 uint _TableSize;
 float _InvCellSize;
@@ -64,25 +83,49 @@ void ScatterSorted(uint3 id : SV_DispatchThreadID)
     _SortedSlots[_CellStarts[_ParticleCells[id.x]] + _ParticleRanks[id.x]] = _ActiveSlots[id.x];
 }
 
+// Copies per-particle data into grid order.
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void GatherVectors(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _ActiveCount)
+        _GatherTarget[id.x] = _GatherSource[_SortedSlots[id.x]];
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void GatherInts(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < _ActiveCount)
+        _GatherIntTarget[id.x] = _GatherIntSource[_SortedSlots[id.x]];
+}
+
+// Self-collision of cloth and ropes: particles of the same group that are closer than the contact distance in their
+// rest pose (neighbours along the mesh) would fight the constraints that hold them there, so they never collide (Flex
+// §8).
+bool AreNeighborsAtRest(uint i, uint j)
+{
+    float4 restI = _RestPositions[_SortedSlots[i]];
+    float4 restJ = _RestPositions[_SortedSlots[j]];
+    float3 d = restI.xyz - restJ.xyz;
+    return restI.w > 0.0 && restJ.w > 0.0 && dot(d, d) < _RestFilterDistance * _RestFilterDistance;
+}
+
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void BuildNeighbors(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= _ActiveCount)
+    uint i = id.x;
+    if (i >= _ActiveCount)
         return;
 
-    uint slot = _ActiveSlots[id.x];
-    float4 xi = _Positions[slot];
-    int phase = _Phases[slot];
-    float4 restI = _RestPositions[slot];
-    float restFilterSq = _RestFilterDistance * _RestFilterDistance;
+    float4 xi = _SortedPositions[i];
+    int phase = _SortedPhases[i];
     int3 cell = CellCoord(xi.xyz, _InvCellSize);
     float radiusSq = _SearchRadius * _SearchRadius;
     float fluidRadiusSq = _FluidSearchRadius * _FluidSearchRadius;
+    float largestSq = max(radiusSq, fluidRadiusSq);
     bool fluidI = IsFluid(phase);
     uint count = 0;
+    uint solids = 0;
 
-    // Two of the 27 cells can hash to the same bucket, and a bucket also holds particles of unrelated cells. A
-    // candidate is accepted only from the cell it actually lies in, so every pair is listed exactly once.
     for (int dz = -1; dz <= 1; dz++)
     for (int dy = -1; dy <= 1; dy++)
     for (int dx = -1; dx <= 1; dx++)
@@ -90,44 +133,40 @@ void BuildNeighbors(uint3 id : SV_DispatchThreadID)
         int3 neighborCell = cell + int3(dx, dy, dz);
         uint bucket = HashCell(neighborCell, _TableSize - 1);
         uint end = _CellStarts[bucket + 1];
-        for (uint k = _CellStarts[bucket]; k < end; k++)
+        for (uint j = _CellStarts[bucket]; j < end; j++)
         {
-            uint other = _SortedSlots[k];
-            if (other == slot)
-                continue;
-
-            float4 xj = _Positions[other];
-            if (any(CellCoord(xj.xyz, _InvCellSize) != neighborCell))
-                continue;
+            float4 xj = _SortedPositions[j];
             float3 d = xi.xyz - xj.xyz;
             float distanceSq = dot(d, d);
-            if (distanceSq >= max(radiusSq, fluidRadiusSq))
+            if (distanceSq >= largestSq || j == i || (xi.w <= 0.0 && xj.w <= 0.0))
                 continue;
-            if (xi.w <= 0.0 && xj.w <= 0.0)
+            // Two of the 27 cells can hash to the same bucket. A candidate is accepted only from the cell it lies
+            // in, so every pair is listed exactly once.
+            if (any(CellCoord(xj.xyz, _InvCellSize) != neighborCell))
                 continue;
-            int otherPhase = _Phases[other];
-            if (distanceSq >= (fluidI || IsFluid(otherPhase) ? fluidRadiusSq : radiusSq))
+            int otherPhase = _SortedPhases[j];
+            bool fluidJ = IsFluid(otherPhase);
+            if (distanceSq >= (fluidI || fluidJ ? fluidRadiusSq : radiusSq) || !PhasesInteract(phase, otherPhase))
                 continue;
-            if (!PhasesInteract(phase, otherPhase))
+            if (((phase ^ otherPhase) & PHASE_GROUP_MASK) == 0 && !(fluidI && fluidJ) && AreNeighborsAtRest(i, j))
                 continue;
-
-            // Self-collision of cloth and ropes: particles of the same group that are closer than the contact
-            // distance in their rest pose (neighbours along the mesh) would fight the constraints that hold them
-            // there, so they never collide (Flex Sec. 8).
-            float4 restJ = _RestPositions[other];
-            if (restI.w > 0.0 && restJ.w > 0.0 && ((phase ^ otherPhase) & PHASE_GROUP_MASK) == 0)
-            {
-                float3 restD = restI.xyz - restJ.xyz;
-                if (dot(restD, restD) < restFilterSq)
-                    continue;
-            }
 
             if (count < MAX_NEIGHBORS)
-                _Neighbors[slot * MAX_NEIGHBORS + count] = other;
+            {
+                uint k = count;
+                if (!fluidJ)
+                {
+                    // Into the solid part: the first fluid neighbour makes room and moves to the end.
+                    if (solids != count)
+                        _Neighbors[NeighborEntry(i, count)] = _Neighbors[NeighborEntry(i, solids)];
+                    k = solids++;
+                }
+                _Neighbors[NeighborEntry(i, k)] = j;
+            }
             count++;
         }
     }
 
-    // May exceed MAX_NEIGHBORS; readers clamp. The true count shows whether the list overflowed.
-    _NeighborCounts[slot] = count;
+    // The count may exceed MAX_NEIGHBORS; readers clamp. The true count shows whether the list overflowed.
+    _NeighborCounts[i] = uint2(count, solids);
 }

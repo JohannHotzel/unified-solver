@@ -24,12 +24,14 @@ namespace UnifiedSolver.Rendering
         public const int Stride = 4;
 
         readonly ComputeShader shader;
+        readonly int isolatedKernel;
         readonly int kernel;
         GraphicsBuffer ellipsoids;
 
         public FluidAnisotropy()
         {
             shader = SolverShaders.LoadCompute(SolverShaders.FluidAnisotropyPath);
+            isolatedKernel = shader.FindKernel("Isolated");
             kernel = shader.FindKernel("Anisotropy");
         }
 
@@ -60,12 +62,20 @@ namespace UnifiedSolver.Rendering
 
             settings.Validate();
             float r = core.Settings.particleRadius;
-            cmd.SetComputeBufferParam(shader, kernel, ShaderIds.Positions, core.PositionBuffer);
-            cmd.SetComputeBufferParam(shader, kernel, ShaderIds.Phases, core.PhaseBuffer);
-            cmd.SetComputeBufferParam(shader, kernel, ShaderIds.ActiveSlots, core.ActiveSlotBuffer);
-            cmd.SetComputeBufferParam(shader, kernel, ShaderIds.Neighbors, core.NeighborBuffer);
-            cmd.SetComputeBufferParam(shader, kernel, ShaderIds.NeighborCounts, core.NeighborCountBuffer);
-            cmd.SetComputeBufferParam(shader, kernel, EllipsoidsId, ellipsoids);
+            NeighborGrid grid = core.Grid;
+            foreach (int k in new[] { isolatedKernel, kernel })
+            {
+                cmd.SetComputeBufferParam(shader, k, ShaderIds.Positions, core.PositionBuffer);
+                cmd.SetComputeBufferParam(shader, k, ShaderIds.Phases, core.PhaseBuffer);
+                cmd.SetComputeBufferParam(shader, k, EllipsoidsId, ellipsoids);
+            }
+            cmd.SetComputeBufferParam(shader, isolatedKernel, ShaderIds.ActiveSlots, core.ActiveSlotBuffer);
+            cmd.SetComputeBufferParam(shader, kernel, ShaderIds.SortedSlots, grid.SortedSlots);
+            cmd.SetComputeBufferParam(shader, kernel, ShaderIds.SortedPositions, grid.SortedPositions);
+            cmd.SetComputeBufferParam(shader, kernel, ShaderIds.SortedPhases, grid.SortedPhases);
+            cmd.SetComputeBufferParam(shader, kernel, ShaderIds.Neighbors, grid.Neighbors);
+            cmd.SetComputeBufferParam(shader, kernel, ShaderIds.NeighborCounts, grid.NeighborCounts);
+            cmd.SetComputeIntParam(shader, ShaderIds.SortedCount, grid.SortedCount);
             cmd.SetComputeIntParam(shader, ShaderIds.ActiveCount, active);
             cmd.SetComputeFloatParam(shader, AnisotropyRadiusId, core.Settings.FluidKernelRadius);
             cmd.SetComputeFloatParam(shader, SmoothingId, settings.smoothing);
@@ -75,7 +85,9 @@ namespace UnifiedSolver.Rendering
             cmd.SetComputeIntParam(shader, IsolatedNeighborsId, settings.isolatedNeighbors);
             float scale = (float)FluidSurfaceMath.InteriorRadius(settings.smoothing, settings.maxAnisotropy);
             cmd.SetComputeFloatParam(shader, RadiusScaleId, scale * r);
-            cmd.DispatchCompute(shader, kernel, SolverShaders.GroupCount(active), 1, 1);
+            cmd.DispatchCompute(shader, isolatedKernel, SolverShaders.GroupCount(active), 1, 1);
+            if (grid.SortedCount > 0)
+                cmd.DispatchCompute(shader, kernel, SolverShaders.GroupCount(grid.SortedCount), 1, 1);
         }
 
         public void Dispose()

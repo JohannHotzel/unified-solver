@@ -7,6 +7,9 @@ namespace UnifiedSolver
     /// <summary>
     /// Sorted hash grid and per-particle neighbour lists (Neighbors.compute). The domain is unbounded: cells are
     /// hashed into a table whose size depends only on the particle capacity.
+    /// <para>The particles sorted by cell are the grid order; a particle's place in it is its sorted index. The lists
+    /// hold sorted indices, and the kernels that walk them read copies of the particle data in grid order
+    /// (<see cref="RecordGather"/>), because neighbours are then close together in memory.</para>
     /// </summary>
     sealed class NeighborGrid : IDisposable
     {
@@ -15,14 +18,12 @@ namespace UnifiedSolver
         // m = 0.5 and 65 for m = 1, a little more where the fluid is compressed. Contacts alone need far fewer.
         public const int MaxNeighbors = 96;
 
-        static readonly int CellStartsId = Shader.PropertyToID("_CellStarts");
         static readonly int ParticleCellsId = Shader.PropertyToID("_ParticleCells");
         static readonly int ParticleRanksId = Shader.PropertyToID("_ParticleRanks");
-        static readonly int SortedSlotsId = Shader.PropertyToID("_SortedSlots");
-        static readonly int NeighborsId = Shader.PropertyToID("_Neighbors");
-        static readonly int NeighborCountsId = Shader.PropertyToID("_NeighborCounts");
-        static readonly int TableSizeId = Shader.PropertyToID("_TableSize");
-        static readonly int InvCellSizeId = Shader.PropertyToID("_InvCellSize");
+        static readonly int GatherSourceId = Shader.PropertyToID("_GatherSource");
+        static readonly int GatherTargetId = Shader.PropertyToID("_GatherTarget");
+        static readonly int GatherIntSourceId = Shader.PropertyToID("_GatherIntSource");
+        static readonly int GatherIntTargetId = Shader.PropertyToID("_GatherIntTarget");
         static readonly int SearchRadiusId = Shader.PropertyToID("_SearchRadius");
         static readonly int FluidSearchRadiusId = Shader.PropertyToID("_FluidSearchRadius");
         static readonly int RestFilterDistanceId = Shader.PropertyToID("_RestFilterDistance");
@@ -31,6 +32,8 @@ namespace UnifiedSolver
         readonly int clearKernel;
         readonly int hashKernel;
         readonly int scatterKernel;
+        readonly int gatherVectorsKernel;
+        readonly int gatherIntsKernel;
         readonly int neighborsKernel;
         readonly GpuScan scan;
 
@@ -40,6 +43,8 @@ namespace UnifiedSolver
             clearKernel = shader.FindKernel("ClearCells");
             hashKernel = shader.FindKernel("HashParticles");
             scatterKernel = shader.FindKernel("ScatterSorted");
+            gatherVectorsKernel = shader.FindKernel("GatherVectors");
+            gatherIntsKernel = shader.FindKernel("GatherInts");
             neighborsKernel = shader.FindKernel("BuildNeighbors");
 
             // Twice as many buckets as particles keeps buckets short; a power of two allows masking.
@@ -50,9 +55,11 @@ namespace UnifiedSolver
             ParticleCells = Create(particleCapacity, "ParticleCells");
             ParticleRanks = Create(particleCapacity, "ParticleRanks");
             SortedSlots = Create(particleCapacity, "SortedSlots");
-            Neighbors = Create(particleCapacity * MaxNeighbors, "Neighbors");
-            NeighborCounts = Create(particleCapacity, "NeighborCounts");
-            NeighborCounts.SetData(new uint[particleCapacity]);
+            SortedPositions = Create(particleCapacity, "SortedPositions", 16);
+            SortedPhases = Create(particleCapacity, "SortedPhases");
+            Neighbors = Create(SolverShaders.GroupCount(particleCapacity) * SolverShaders.ThreadGroupSize * MaxNeighbors,
+                "Neighbors");
+            NeighborCounts = Create(particleCapacity, "NeighborCounts", 8);
         }
 
         public int TableSize { get; }
@@ -60,15 +67,28 @@ namespace UnifiedSolver
         /// <summary>Edge of the cells of the last build: the 27 cells around a point cover this distance.</summary>
         public float CellSize { get; private set; }
 
+        /// <summary>Number of particles in the grid order of the last build.</summary>
+        public int SortedCount { get; private set; }
+
         public GraphicsBuffer CellStarts { get; }
         public GraphicsBuffer ParticleCells { get; }
         public GraphicsBuffer ParticleRanks { get; }
+
+        /// <summary>The grid order: the particle slot of every sorted index.</summary>
         public GraphicsBuffer SortedSlots { get; }
 
-        /// <summary><see cref="MaxNeighbors"/> slots per particle slot.</summary>
+        /// <summary>float4 per sorted index: the positions the grid was built for, until gathered again.</summary>
+        public GraphicsBuffer SortedPositions { get; }
+
+        /// <summary>Phase per sorted index.</summary>
+        public GraphicsBuffer SortedPhases { get; }
+
+        /// <summary><see cref="MaxNeighbors"/> sorted indices per sorted index, solid neighbours before fluid ones,
+        /// at the places given by <see cref="NeighborEntry"/>.</summary>
         public GraphicsBuffer Neighbors { get; }
 
-        /// <summary>Neighbours found per particle slot. Values above <see cref="MaxNeighbors"/> mean overflow.</summary>
+        /// <summary>uint2 per sorted index: all neighbours found (above <see cref="MaxNeighbors"/> the list
+        /// overflowed), and how many of the listed ones are solid.</summary>
         public GraphicsBuffer NeighborCounts { get; }
 
         /// <summary>
@@ -83,6 +103,7 @@ namespace UnifiedSolver
             GraphicsBuffer restPositions, GraphicsBuffer activeSlots, int activeCount, float searchRadius,
             float fluidSearchRadius, float restFilterDistance)
         {
+            SortedCount = Mathf.Max(activeCount, 0);
             if (activeCount <= 0)
                 return;
             if (!(searchRadius > 0f))
@@ -92,19 +113,19 @@ namespace UnifiedSolver
             float cellSize = Mathf.Max(searchRadius, fluidSearchRadius);
             CellSize = cellSize;
             int particleGroups = SolverShaders.GroupCount(activeCount);
-            cmd.SetComputeIntParam(shader, TableSizeId, TableSize);
+            cmd.SetComputeIntParam(shader, ShaderIds.TableSize, TableSize);
             cmd.SetComputeIntParam(shader, ShaderIds.ActiveCount, activeCount);
-            cmd.SetComputeFloatParam(shader, InvCellSizeId, 1f / cellSize);
+            cmd.SetComputeFloatParam(shader, ShaderIds.InvCellSize, 1f / cellSize);
             cmd.SetComputeFloatParam(shader, SearchRadiusId, searchRadius);
             cmd.SetComputeFloatParam(shader, FluidSearchRadiusId, fluidSearchRadius);
             cmd.SetComputeFloatParam(shader, RestFilterDistanceId, restFilterDistance);
 
-            cmd.SetComputeBufferParam(shader, clearKernel, CellStartsId, CellStarts);
+            cmd.SetComputeBufferParam(shader, clearKernel, ShaderIds.CellStarts, CellStarts);
             cmd.DispatchCompute(shader, clearKernel, SolverShaders.GroupCount(TableSize + 1), 1, 1);
 
             cmd.SetComputeBufferParam(shader, hashKernel, ShaderIds.Positions, positions);
             cmd.SetComputeBufferParam(shader, hashKernel, ShaderIds.ActiveSlots, activeSlots);
-            cmd.SetComputeBufferParam(shader, hashKernel, CellStartsId, CellStarts);
+            cmd.SetComputeBufferParam(shader, hashKernel, ShaderIds.CellStarts, CellStarts);
             cmd.SetComputeBufferParam(shader, hashKernel, ParticleCellsId, ParticleCells);
             cmd.SetComputeBufferParam(shader, hashKernel, ParticleRanksId, ParticleRanks);
             cmd.DispatchCompute(shader, hashKernel, particleGroups, 1, 1);
@@ -112,21 +133,47 @@ namespace UnifiedSolver
             scan.RecordExclusiveScan(cmd, CellStarts, TableSize + 1);
 
             cmd.SetComputeBufferParam(shader, scatterKernel, ShaderIds.ActiveSlots, activeSlots);
-            cmd.SetComputeBufferParam(shader, scatterKernel, CellStartsId, CellStarts);
+            cmd.SetComputeBufferParam(shader, scatterKernel, ShaderIds.CellStarts, CellStarts);
             cmd.SetComputeBufferParam(shader, scatterKernel, ParticleCellsId, ParticleCells);
             cmd.SetComputeBufferParam(shader, scatterKernel, ParticleRanksId, ParticleRanks);
-            cmd.SetComputeBufferParam(shader, scatterKernel, SortedSlotsId, SortedSlots);
+            cmd.SetComputeBufferParam(shader, scatterKernel, ShaderIds.SortedSlots, SortedSlots);
             cmd.DispatchCompute(shader, scatterKernel, particleGroups, 1, 1);
 
-            cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.Positions, positions);
-            cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.Phases, phases);
+            RecordGather(cmd, positions, SortedPositions);
+            cmd.SetComputeBufferParam(shader, gatherIntsKernel, ShaderIds.SortedSlots, SortedSlots);
+            cmd.SetComputeBufferParam(shader, gatherIntsKernel, GatherIntSourceId, phases);
+            cmd.SetComputeBufferParam(shader, gatherIntsKernel, GatherIntTargetId, SortedPhases);
+            cmd.DispatchCompute(shader, gatherIntsKernel, particleGroups, 1, 1);
+
+            cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.SortedPositions, SortedPositions);
+            cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.SortedPhases, SortedPhases);
             cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.RestPositions, restPositions);
-            cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.ActiveSlots, activeSlots);
-            cmd.SetComputeBufferParam(shader, neighborsKernel, CellStartsId, CellStarts);
-            cmd.SetComputeBufferParam(shader, neighborsKernel, SortedSlotsId, SortedSlots);
-            cmd.SetComputeBufferParam(shader, neighborsKernel, NeighborsId, Neighbors);
-            cmd.SetComputeBufferParam(shader, neighborsKernel, NeighborCountsId, NeighborCounts);
+            cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.CellStarts, CellStarts);
+            cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.SortedSlots, SortedSlots);
+            cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.Neighbors, Neighbors);
+            cmd.SetComputeBufferParam(shader, neighborsKernel, ShaderIds.NeighborCounts, NeighborCounts);
             cmd.DispatchCompute(shader, neighborsKernel, particleGroups, 1, 1);
+        }
+
+        /// <summary>
+        /// Copies a float4 per particle slot into grid order: target[i] = source[SortedSlots[i]] for every sorted index
+        /// of the last build.
+        /// </summary>
+        public void RecordGather(CommandBuffer cmd, GraphicsBuffer source, GraphicsBuffer target)
+        {
+            cmd.SetComputeIntParam(shader, ShaderIds.ActiveCount, SortedCount);
+            cmd.SetComputeBufferParam(shader, gatherVectorsKernel, ShaderIds.SortedSlots, SortedSlots);
+            cmd.SetComputeBufferParam(shader, gatherVectorsKernel, GatherSourceId, source);
+            cmd.SetComputeBufferParam(shader, gatherVectorsKernel, GatherTargetId, target);
+            cmd.DispatchCompute(shader, gatherVectorsKernel, SolverShaders.GroupCount(SortedCount), 1, 1);
+        }
+
+        /// <summary>Place of the k-th neighbour of a sorted index in <see cref="Neighbors"/>, as NeighborEntry in
+        /// SolverCommon.hlsl.</summary>
+        public static int NeighborEntry(int sortedIndex, int k)
+        {
+            int lane = sortedIndex % SolverShaders.ThreadGroupSize;
+            return (sortedIndex - lane) * MaxNeighbors + k * SolverShaders.ThreadGroupSize + lane;
         }
 
         public void Dispose()
@@ -136,11 +183,13 @@ namespace UnifiedSolver
             ParticleCells.Release();
             ParticleRanks.Release();
             SortedSlots.Release();
+            SortedPositions.Release();
+            SortedPhases.Release();
             Neighbors.Release();
             NeighborCounts.Release();
         }
 
-        static GraphicsBuffer Create(int count, string name) =>
-            new(GraphicsBuffer.Target.Structured, count, sizeof(uint)) { name = "UnifiedSolver." + name };
+        static GraphicsBuffer Create(int count, string name, int stride = sizeof(uint)) =>
+            new(GraphicsBuffer.Target.Structured, count, stride) { name = "UnifiedSolver." + name };
     }
 }

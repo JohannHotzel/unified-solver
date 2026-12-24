@@ -18,9 +18,13 @@
 // kernel radius plus the margin of a fluid particle. R is the kernel radius h = 4r, the support of the SPH kernel as
 // in Yu & Turk, whose r_i = 2 h_i is the support of their cubic spline. Only fluid neighbours count.
 //
+// The lists hold sorted indices (see Neighbors.compute). A particle written since the last step has none yet, so
+// Isolated first makes every active particle a sphere, then Anisotropy replaces those that took part in the step.
+//
 // Output per particle slot, four float4: the smoothed centre (w 1 for a drawn particle, 0 otherwise), then the three
 // axes of the ellipsoid scaled by their radii (mutually orthogonal), all in solver space.
 
+#pragma kernel Isolated
 #pragma kernel Anisotropy
 
 #include "../../SolverCommon.hlsl"
@@ -29,8 +33,12 @@ StructuredBuffer<float4> _Positions;    // xyz position, w inverse mass
 StructuredBuffer<int> _Phases;
 StructuredBuffer<uint> _ActiveSlots;
 uint _ActiveCount;
+StructuredBuffer<uint> _SortedSlots;
+uint _SortedCount;                      // particles of the last step
+StructuredBuffer<float4> _SortedPositions;  // at its end
+StructuredBuffer<int> _SortedPhases;
 StructuredBuffer<uint> _Neighbors;
-StructuredBuffer<uint> _NeighborCounts;
+StructuredBuffer<uint2> _NeighborCounts;
 RWStructuredBuffer<float4> _Ellipsoids; // 4 per slot, see above
 
 float _AnisotropyRadius;    // R
@@ -90,25 +98,45 @@ void SymmetricEigen(float a00, float a01, float a02, float a11, float a12, float
     if (values.z > values.y) { tv = values.y; values.y = values.z; values.z = tv; te = e1; e1 = e2; e2 = te; }
 }
 
+// Gas is drawn as smoke, not as a liquid surface.
+bool IsDrawn(int phase)
+{
+    return IsFluid(phase) && !IsGas(phase) && (phase & PHASE_HIDDEN) == 0;
+}
+
+void WriteEllipsoid(uint slot, float3 center, float3 axis0, float3 axis1, float3 axis2)
+{
+    uint base = slot * 4;
+    _Ellipsoids[base] = float4(center, 1.0);
+    _Ellipsoids[base + 1] = float4(axis0, 0.0);
+    _Ellipsoids[base + 2] = float4(axis1, 0.0);
+    _Ellipsoids[base + 3] = float4(axis2, 0.0);
+}
+
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
-void Anisotropy(uint3 id : SV_DispatchThreadID)
+void Isolated(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= _ActiveCount)
         return;
 
     uint slot = _ActiveSlots[id.x];
-    uint base = slot * 4;
-    int phase = _Phases[slot];
-    float3 xi = _Positions[slot].xyz;
-    // Gas is drawn as smoke, not as a liquid surface.
-    if (!IsFluid(phase) || IsGas(phase) || (phase & PHASE_HIDDEN) != 0)
-    {
-        _Ellipsoids[base] = float4(xi, 0.0);
-        _Ellipsoids[base + 1] = 0.0;
-        _Ellipsoids[base + 2] = 0.0;
-        _Ellipsoids[base + 3] = 0.0;
+    float r = _IsolatedRadius;
+    WriteEllipsoid(slot, _Positions[slot].xyz, float3(r, 0.0, 0.0), float3(0.0, r, 0.0), float3(0.0, 0.0, r));
+    if (!IsDrawn(_Phases[slot]))
+        _Ellipsoids[slot * 4] = float4(_Positions[slot].xyz, 0.0);
+}
+
+[numthreads(THREAD_GROUP_SIZE, 1, 1)]
+void Anisotropy(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _SortedCount)
         return;
-    }
+
+    uint slot = _SortedSlots[i];
+    if (!IsDrawn(_Phases[slot]))
+        return;
+    float3 xi = _Positions[slot].xyz;
 
     // Weighted sums relative to x_i, which keeps them small for float precision. The particle itself has weight 1.
     float radiusSq = _AnisotropyRadius * _AnisotropyRadius;
@@ -117,14 +145,13 @@ void Anisotropy(uint3 id : SV_DispatchThreadID)
     float3 first = 0.0;
     float s00 = 0.0, s01 = 0.0, s02 = 0.0, s11 = 0.0, s12 = 0.0, s22 = 0.0;
     uint neighbors = 0;
-    uint count = min(_NeighborCounts[slot], (uint)MAX_NEIGHBORS);
-    for (uint k = 0; k < count; k++)
+    uint count = min(_NeighborCounts[i].x, (uint)MAX_NEIGHBORS);
+    for (uint k = _NeighborCounts[i].y; k < count; k++)
     {
-        uint j = _Neighbors[slot * MAX_NEIGHBORS + k];
-        int phaseJ = _Phases[j];
-        if (!IsFluid(phaseJ) || IsGas(phaseJ) || (phaseJ & PHASE_HIDDEN) != 0)
+        uint j = _Neighbors[NeighborEntry(i, k)];
+        if (!IsDrawn(_SortedPhases[j]))
             continue;
-        float3 d = _Positions[j].xyz - xi;
+        float3 d = _SortedPositions[j].xyz - xi;
         float distanceSq = dot(d, d);
         if (distanceSq >= radiusSq)
             continue;
@@ -172,8 +199,5 @@ void Anisotropy(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    _Ellipsoids[base] = float4(center, 1.0);
-    _Ellipsoids[base + 1] = float4(axis0 * radii.x, 0.0);
-    _Ellipsoids[base + 2] = float4(axis1 * radii.y, 0.0);
-    _Ellipsoids[base + 3] = float4(axis2 * radii.z, 0.0);
+    WriteEllipsoid(slot, center, axis0 * radii.x, axis1 * radii.y, axis2 * radii.z);
 }

@@ -50,6 +50,22 @@ These decisions apply to every phase.
    (`AsyncGPUReadback`).
 10. **Metal compatible.** No float atomics, no 64-bit atomics, wave intrinsics only as an optional fast path.
 
+## Next work packages
+
+The list the user confirmed on 2026-12-24, in the order they are worked on. Details of 3–8 are under "Open points".
+
+| # | Package | State |
+|---|---|---|
+| 1 | **Performance**: find out what limits water and smoke on a MacBook, and make larger scenes possible | in progress |
+| 2 | **Setting up scenes**: previews in the editor of what a scene will look like, and hints about settings that do not fit | open |
+| 3 | **Contact direction** from the start of the substep: walls that end at the ground, thin walls, gas through cloth | open |
+| 4 | **Minimum iterations** as soon as a solver holds fluid | open |
+| 5 | **Pile and buoyancy**: rest overlap | open |
+| 6 | **Ball drop**: is the jet physical? | open |
+| 7 | **Smoke and cloth, B6**: the smoke hardly pushes the cloth | open |
+| 8 | **Visible small things**: judder without interpolation, fluttering folds, spilled drops that slide away | open |
+| 9 | **Review** of the whole code | open |
+
 ## Open points
 
 All open points of the phases in one list (2026-12-21). They are looked at together after the last phase and do

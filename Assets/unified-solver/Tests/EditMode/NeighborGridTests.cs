@@ -142,10 +142,26 @@ namespace UnifiedSolver.Tests
                     SearchRadius, fluidSearchRadius, 0f);
                 Graphics.ExecuteCommandBuffer(cmd);
 
+                // The lists are per sorted index and hold sorted indices: back to slots. Solid neighbours come first.
+                var slots = new uint[active.Length];
+                var sortedNeighbors = new uint[grid.Neighbors.count];
+                var sortedCounts = new Vector2Int[active.Length];
+                grid.SortedSlots.GetData(slots, 0, 0, slots.Length);
+                grid.Neighbors.GetData(sortedNeighbors);
+                grid.NeighborCounts.GetData(sortedCounts, 0, 0, sortedCounts.Length);
                 var neighbors = new uint[Capacity * NeighborGrid.MaxNeighbors];
                 var counts = new uint[Capacity];
-                grid.Neighbors.GetData(neighbors);
-                grid.NeighborCounts.GetData(counts);
+                for (int i = 0; i < active.Length; i++)
+                {
+                    counts[slots[i]] = (uint)sortedCounts[i].x;
+                    for (int k = 0; k < Mathf.Min(sortedCounts[i].x, NeighborGrid.MaxNeighbors); k++)
+                    {
+                        uint j = slots[sortedNeighbors[NeighborGrid.NeighborEntry(i, k)]];
+                        neighbors[slots[i] * NeighborGrid.MaxNeighbors + k] = j;
+                        Assert.That(ParticlePhase.HasFlags(phases[j], ParticlePhase.Fluid),
+                            Is.EqualTo(k >= sortedCounts[i].y), "solid neighbours are listed before fluid ones");
+                    }
+                }
                 return (neighbors, counts);
             }
             finally

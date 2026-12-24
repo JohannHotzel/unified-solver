@@ -124,22 +124,37 @@ float GroundConstraint(float4 plane, float3 x, float3 xn, float particleRadius, 
 // rest density for the default margin of 0.5 r and 65 for a margin of 1 r (see NeighborGrid).
 #define MAX_NEIGHBORS 96
 
+// Place of the k-th neighbour of sorted index i in _Neighbors. The lists of the 64 particles of a thread group are
+// interleaved, first all first neighbours, then all second ones, so the threads of a group read adjacent entries.
+uint NeighborEntry(uint i, uint k)
+{
+    return (i - i % THREAD_GROUP_SIZE) * MAX_NEIGHBORS + k * THREAD_GROUP_SIZE + i % THREAD_GROUP_SIZE;
+}
+
 int3 CellCoord(float3 position, float invCellSize)
 {
     // Clamp so the conversion to int cannot overflow for absurd coordinates.
     return int3(floor(clamp(position * invCellSize, -1073741824.0, 1073741824.0)));
 }
 
+// Blocks of 4^3 cells are hashed, and the cells of a block lie next to each other in the table in Morton order. So the
+// cells around a particle are mostly close together in the grid order, and with them the copies of the particle data
+// that the neighbour loops read (see Neighbors.compute).
+// The table must hold at least one block (64 buckets).
 uint HashCell(int3 cell, uint tableMask)
 {
+    int3 block = cell >> 2;
     // Spatial hash of Teschner et al. 2003, followed by the murmur3 finaliser so the low bits are well mixed.
-    uint h = ((uint)cell.x * 73856093u) ^ ((uint)cell.y * 19349663u) ^ ((uint)cell.z * 83492791u);
+    uint h = ((uint)block.x * 73856093u) ^ ((uint)block.y * 19349663u) ^ ((uint)block.z * 83492791u);
     h ^= h >> 16;
     h *= 0x85ebca6bu;
     h ^= h >> 13;
     h *= 0xc2b2ae35u;
     h ^= h >> 16;
-    return h & tableMask;
+    uint3 low = (uint3)cell & 1u;
+    uint3 high = ((uint3)cell >> 1) & 1u;
+    uint morton = low.x | low.y << 1 | low.z << 2 | high.x << 3 | high.y << 4 | high.z << 5;
+    return (h << 6 | morton) & tableMask;
 }
 
 #endif

@@ -16,18 +16,21 @@
 // a resting pool, gained energy without bound. Akinci et al. 2012, whom PBF §9 points to, sample boundaries with
 // particles; for analytic shapes their contribution is integrated here instead (BoundaryDensity, ShapesDensity).
 //
-// Per iteration: FluidLambdas (density and lambda per fluid particle), FluidDeltas (PBF Eq. 12/14, gathered per
-// particle into the displacement buffer), then ApplyDisplacements (Particles.compute).
+// Per iteration: FluidLambdas (density and lambda per fluid particle), then FluidDeltas, which moves every particle by
+// the corrections of its neighbours (PBF Eq. 12/14).
+//
+// The kernels with neighbour loops run over sorted indices and read copies of the particles in grid order, which
+// SolverCore refreshes before each group of them (see Neighbors.compute). They write the particles themselves, so
+// no particle sees another's update half done.
 //
 // After the velocity update of a substep (PBF Alg. 1, line 22): FluidVorticityNormals (vorticity, PBF Eq. 15, and
-// the surface normals of Akinci §2.2), FluidVelocityDeltas (XSPH viscosity PBF Eq. 17, vorticity confinement PBF
-// Eq. 16, surface tension Akinci Eq. 1-5, adhesion Akinci Eq. 6-7), ApplyFluidVelocities. These are evaluated from
-// the velocities of the substep and applied together, so no particle sees another's update half done.
+// the surface normals of Akinci §2.2), FluidForces (XSPH viscosity PBF Eq. 17, vorticity confinement PBF
+// Eq. 16, surface tension Akinci Eq. 1-5, adhesion Akinci Eq. 6-7), all from the velocities of the substep.
 //
 // Gas (Flex §7.2) is a fluid with the gas flag. It has the same density constraint; its temperature T (heated in
 // boxes and cooling at a rate, UpdateGasTemperatures once per step) scales its gravity (Particles.compute), and among
 // the velocity forces it adds drag against the air at free surfaces (Flex Eq. 29), baroclinic turbulence (Flex Eq.
-// 30-32, vortex strength in FluidVorticityNormals, its force in FluidVelocityDeltas) and its own cohesion. After the
+// 30-32, vortex strength in FluidVorticityNormals, its force in FluidForces) and its own cohesion. After the
 // velocity update of the last substep of a step, before these forces (Flex Alg. 1, steps 24-26), AdvectDiffuse
 // carries the diffuse particles (smoke) along with the fluid (Flex Eq. 28).
 //
@@ -40,8 +43,7 @@
 #pragma kernel FluidLambdas
 #pragma kernel FluidDeltas
 #pragma kernel FluidVorticityNormals
-#pragma kernel FluidVelocityDeltas
-#pragma kernel ApplyFluidVelocities
+#pragma kernel FluidForces
 #pragma kernel DrainParticles
 #pragma kernel UpdateGasTemperatures
 #pragma kernel AdvectDiffuse
@@ -57,17 +59,24 @@ RWStructuredBuffer<float4> _Velocities;
 RWStructuredBuffer<int> _Phases;
 StructuredBuffer<uint> _ActiveSlots;
 uint _ActiveCount;
-StructuredBuffer<uint> _Neighbors;
-StructuredBuffer<uint> _NeighborCounts;
 
+// Grid order (Neighbors.compute): neighbour lists and copies, all per sorted index.
+StructuredBuffer<uint> _SortedSlots;
+StructuredBuffer<float4> _SortedPositions;
+StructuredBuffer<float4> _SortedVelocities;
+StructuredBuffer<int> _SortedPhases;
+RWStructuredBuffer<float4> _SortedGasStates;
+StructuredBuffer<uint> _Neighbors;
+StructuredBuffer<uint2> _NeighborCounts;
+
+// Results of the kernels, per sorted index.
 RWStructuredBuffer<float> _FluidDensities;       // rho_i / rho_0 of fluid particles, 0 for others
 RWStructuredBuffer<float> _FluidLambdas;         // lambda_i of fluid particles, 0 for others
-RWStructuredBuffer<float4> _Displacements;       // position corrections, applied by ApplyDisplacements
 RWStructuredBuffer<float4> _FluidNormals;        // xyz: Akinci's surface normal n_i
 RWStructuredBuffer<float4> _FluidVorticity;      // xyz: vorticity omega_i, w: |omega_i|
-RWStructuredBuffer<float4> _FluidVelocityDeltas; // velocity change of the substep's fluid forces
 RWStructuredBuffer<float4> _FluidBoundary;       // xyz: s grad B of the shapes and ground, w: s B (BoundaryDensity)
-RWStructuredBuffer<float4> _GasStates;           // xyz: vortex strength omega_i of gas in 1/s^2, w: temperature T
+
+RWStructuredBuffer<float4> _GasStates;           // per slot, xyz: vortex strength omega_i of gas in 1/s^2, w: temperature T
 
 StructuredBuffer<GpuCollider> _Colliders;
 uint _ColliderCount;
@@ -222,30 +231,30 @@ float ShapesDensity(float3 x, out float3 gradient)
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void FluidLambdas(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= _ActiveCount)
+    uint i = id.x;
+    if (i >= _ActiveCount)
         return;
 
-    uint slot = _ActiveSlots[id.x];
     float density = 0.0;
     float lambda = 0.0;
     float4 boundary = 0.0;
-    if (IsFluid(_Phases[slot]))
+    if (IsFluid(_SortedPhases[i]))
     {
-        float4 xi = _Positions[slot];
+        float4 xi = _SortedPositions[i];
         float h2 = _KernelRadius * _KernelRadius;
         float sum = Spiky(0.0);
         float3 gradientI = 0.0;     // rho_0 grad_i C_i
         float otherTerms = 0.0;     // rho_0^2 sum_j w_j |grad_j C_i|^2
-        uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
+        uint neighborCount = min(_NeighborCounts[i].x, MAX_NEIGHBORS);
+        uint solids = _NeighborCounts[i].y;
         for (uint k = 0; k < neighborCount; k++)
         {
-            uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
-            float4 xj = _Positions[other];
+            float4 xj = _SortedPositions[_Neighbors[NeighborEntry(i, k)]];
             float3 d = xi.xyz - xj.xyz;
             float distanceSq = dot(d, d);
             if (distanceSq >= h2)
                 continue;
-            float weight = IsFluid(_Phases[other]) ? 1.0 : _SolidWeight;
+            float weight = k < solids ? _SolidWeight : 1.0;
             float r = sqrt(distanceSq);
             sum += weight * Spiky(r);
             if (r > 1e-9 * _KernelRadius)
@@ -267,9 +276,9 @@ void FluidLambdas(uint3 id : SV_DispatchThreadID)
         if (c > 0.0 && denominator > 0.0)
             lambda = -c / denominator;
     }
-    _FluidDensities[slot] = density;
-    _FluidLambdas[slot] = lambda;
-    _FluidBoundary[slot] = boundary;
+    _FluidDensities[i] = density;
+    _FluidLambdas[i] = lambda;
+    _FluidBoundary[i] = boundary;
 }
 
 // Position correction of every particle from the density constraints it takes part in:
@@ -285,26 +294,25 @@ void FluidLambdas(uint3 id : SV_DispatchThreadID)
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void FluidDeltas(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= _ActiveCount)
+    uint i = id.x;
+    if (i >= _ActiveCount)
         return;
 
-    uint slot = _ActiveSlots[id.x];
-    float4 xi = _Positions[slot];
+    float4 xi = _SortedPositions[i];
     if (xi.w <= 0.0)
         return;
 
-    bool fluidI = IsFluid(_Phases[slot]);
-    float lambdaI = _FluidLambdas[slot];
+    bool fluidI = IsFluid(_SortedPhases[i]);
+    float lambdaI = _FluidLambdas[i];
     float h2 = _KernelRadius * _KernelRadius;
     float3 sum = 0.0;
-    uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
-    for (uint k = 0; k < neighborCount; k++)
+    uint neighborCount = min(_NeighborCounts[i].x, MAX_NEIGHBORS);
+    uint solids = _NeighborCounts[i].y;
+    // The solid neighbours come first; a solid particle skips them.
+    for (uint k = fluidI ? 0 : solids; k < neighborCount; k++)
     {
-        uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
-        bool fluidJ = IsFluid(_Phases[other]);
-        if (!fluidI && !fluidJ)
-            continue;
-        float4 xj = _Positions[other];
+        uint j = _Neighbors[NeighborEntry(i, k)];
+        float4 xj = _SortedPositions[j];
         float3 d = xi.xyz - xj.xyz;
         float distanceSq = dot(d, d);
         if (distanceSq >= h2)
@@ -314,9 +322,9 @@ void FluidDeltas(uint3 id : SV_DispatchThreadID)
             continue;
 
         float weight;
-        if (fluidI && fluidJ)
+        if (fluidI && k >= solids)
         {
-            weight = lambdaI + _FluidLambdas[other];
+            weight = lambdaI + _FluidLambdas[j];
             if (_ArtificialPressureScale > 0.0)
             {
                 float ratio = Poly6(distanceSq) * _InvArtificialPressureW;
@@ -326,23 +334,23 @@ void FluidDeltas(uint3 id : SV_DispatchThreadID)
         }
         else
         {
-            weight = _SolidWeight * (fluidI ? lambdaI : _FluidLambdas[other]);
+            weight = _SolidWeight * (fluidI ? lambdaI : _FluidLambdas[j]);
         }
         sum += weight * SpikyGradient(d, r);
     }
     if (fluidI)
-        sum += lambdaI * _FluidBoundary[slot].xyz;
+        sum += lambdaI * _FluidBoundary[i].xyz;
 
     float3 delta = (xi.w * _InvRestDensity) * sum;
     if (any(delta != 0.0))
-        _Displacements[slot] += float4(delta, 0.0);
+        _Positions[_SortedSlots[i]] = float4(xi.xyz + delta, xi.w);
 }
 
 // Volume of a fluid particle: the lattice cell d^3 at rest density, scaled by its density ratio (which is never 0: the
 // particle counts itself).
-float Volume(uint slot)
+float Volume(uint i)
 {
-    return _RestSpacing * _RestSpacing * _RestSpacing / _FluidDensities[slot];
+    return _RestSpacing * _RestSpacing * _RestSpacing / _FluidDensities[i];
 }
 
 // Vorticity omega_i = sum_j V_j v_ij x grad_j W(x_i - x_j), v_ij = v_j - v_i (PBF Eq. 15, with the neighbours'
@@ -363,18 +371,18 @@ float Volume(uint slot)
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
 void FluidVorticityNormals(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= _ActiveCount)
+    uint i = id.x;
+    if (i >= _ActiveCount)
         return;
 
-    uint slot = _ActiveSlots[id.x];
-    int phase = _Phases[slot];
+    int phase = _SortedPhases[i];
     if (!IsFluid(phase))
         return;
 
     bool gasI = IsGas(phase) && _GasTurbulence > 0.0;
-    float3 xi = _Positions[slot].xyz;
-    float3 vi = _Velocities[slot].xyz;
-    float4 gasState = gasI ? _GasStates[slot] : 0.0;
+    float3 xi = _SortedPositions[i].xyz;
+    float3 vi = _SortedVelocities[i].xyz;
+    float4 gasState = gasI ? _SortedGasStates[i] : 0.0;
     float scaleI = GasGravityScale(gasState.w);
     float h2 = _KernelRadius * _KernelRadius;
     float3 omega = 0.0;
@@ -382,15 +390,12 @@ void FluidVorticityNormals(uint3 id : SV_DispatchThreadID)
     float3 densityGradient = 0.0;  // rho_0 grad(rho_i / rho_0) of the particles, as in FluidLambdas
     float3 scaleGradient = 0.0;    // grad s_i
     float3 stretching = 0.0;       // (omega_i . grad) v
-    uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
-    for (uint k = 0; k < neighborCount; k++)
+    uint neighborCount = min(_NeighborCounts[i].x, MAX_NEIGHBORS);
+    uint solids = _NeighborCounts[i].y;
+    for (uint k = gasI ? 0 : solids; k < neighborCount; k++)
     {
-        uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
-        int otherPhase = _Phases[other];
-        bool fluidJ = IsFluid(otherPhase);
-        if (!fluidJ && !gasI)
-            continue;
-        float3 d = xi - _Positions[other].xyz;
+        uint j = _Neighbors[NeighborEntry(i, k)];
+        float3 d = xi - _SortedPositions[j].xyz;
         float distanceSq = dot(d, d);
         if (distanceSq >= h2)
             continue;
@@ -399,30 +404,32 @@ void FluidVorticityNormals(uint3 id : SV_DispatchThreadID)
             continue;
         float3 g = SpikyGradient(d, r);
         if (gasI)
-            densityGradient += (fluidJ ? 1.0 : _SolidWeight) * g;
-        if (!fluidJ)
+            densityGradient += (k < solids ? _SolidWeight : 1.0) * g;
+        if (k < solids)
             continue;
-        float volume = Volume(other);
-        float3 vij = _Velocities[other].xyz - vi;
+        int otherPhase = _SortedPhases[j];
+        float volume = Volume(j);
+        float3 vij = _SortedVelocities[j].xyz - vi;
         // grad_j W(x_i - x_j) = -g
         omega += volume * cross(vij, -g);
         if (((phase ^ otherPhase) & PHASE_GROUP_MASK) == 0)
             normal += volume * g;
         if (gasI && IsGas(otherPhase))
         {
-            scaleGradient += volume * (GasGravityScale(_GasStates[other].w) - scaleI) * g;
+            scaleGradient += volume * (GasGravityScale(_SortedGasStates[j].w) - scaleI) * g;
             stretching += volume * dot(gasState.xyz, g) * vij;
         }
     }
-    _FluidVorticity[slot] = float4(omega, length(omega));
-    _FluidNormals[slot] = float4(_KernelRadius * normal, 0.0);
+    _FluidVorticity[i] = float4(omega, length(omega));
+    _FluidNormals[i] = float4(_KernelRadius * normal, 0.0);
     if (gasI)
     {
-        // Only xyz changes: other threads read the temperature w of this particle.
-        float3 n = (densityGradient + _FluidBoundary[slot].xyz) * _InvRestDensity;
+        float3 n = (densityGradient + _FluidBoundary[i].xyz) * _InvRestDensity;
         float3 torque = cross(scaleGradient + scaleI * n, _Gravity);
         gasState.xyz += _SubstepDt * (stretching + _GasTurbulence * torque);
-        _GasStates[slot] = gasState;
+        // Only xyz changes: other threads read the temperature w of this particle.
+        _SortedGasStates[i] = gasState;
+        _GasStates[_SortedSlots[i]] = gasState;
     }
 }
 
@@ -449,38 +456,36 @@ void FluidVorticityNormals(uint3 id : SV_DispatchThreadID)
 // Forces are integrated over the substep: dv = dt F / m. The pairwise forces conserve momentum; the gas forces do not:
 // they stand for the air around the gas.
 [numthreads(THREAD_GROUP_SIZE, 1, 1)]
-void FluidVelocityDeltas(uint3 id : SV_DispatchThreadID)
+void FluidForces(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= _ActiveCount)
+    uint i = id.x;
+    if (i >= _ActiveCount)
         return;
 
-    uint slot = _ActiveSlots[id.x];
-    float4 xi = _Positions[slot];
-    int phase = _Phases[slot];
+    float4 xi = _SortedPositions[i];
+    int phase = _SortedPhases[i];
     bool fluidI = IsFluid(phase);
     bool gasI = IsGas(phase);
     float tension = gasI ? _GasCohesion : _SurfaceTension;
     bool vortexForce = gasI && _GasTurbulence > 0.0;
-    float3 dv = 0.0;
     if (xi.w > 0.0 && (fluidI || _Adhesion > 0.0))
     {
-        float3 vi = _Velocities[slot].xyz;
+        float3 dv = 0.0;
+        float3 vi = _SortedVelocities[i].xyz;
         float massI = 1.0 / xi.w;
-        float densityI = _FluidDensities[slot];
-        float3 normalI = _FluidNormals[slot].xyz;
-        float4 omegaI = _FluidVorticity[slot];
+        float densityI = _FluidDensities[i];
+        float3 normalI = _FluidNormals[i].xyz;
+        float4 omegaI = _FluidVorticity[i];
         float h2 = _KernelRadius * _KernelRadius;
         float3 acceleration = 0.0;
         float3 eta = 0.0;
-        uint neighborCount = min(_NeighborCounts[slot], MAX_NEIGHBORS);
-        for (uint k = 0; k < neighborCount; k++)
+        uint neighborCount = min(_NeighborCounts[i].x, MAX_NEIGHBORS);
+        uint solids = _NeighborCounts[i].y;
+        // The solid neighbours come first; they only matter to a fluid particle, for the adhesion.
+        for (uint k = fluidI && _Adhesion > 0.0 ? 0 : solids; k < neighborCount; k++)
         {
-            uint other = _Neighbors[slot * MAX_NEIGHBORS + k];
-            int otherPhase = _Phases[other];
-            bool fluidJ = IsFluid(otherPhase);
-            if (!fluidI && !fluidJ)
-                continue;
-            float4 xj = _Positions[other];
+            uint j = _Neighbors[NeighborEntry(i, k)];
+            float4 xj = _SortedPositions[j];
             float3 d = xi.xyz - xj.xyz;
             float distanceSq = dot(d, d);
             if (distanceSq >= h2)
@@ -490,30 +495,31 @@ void FluidVelocityDeltas(uint3 id : SV_DispatchThreadID)
                 continue;
             float3 direction = d / r;
 
-            if (fluidI && fluidJ)
+            if (fluidI && k >= solids)
             {
-                float densityJ = _FluidDensities[other];
+                int otherPhase = _SortedPhases[j];
+                float densityJ = _FluidDensities[j];
                 // A kinematic fluid neighbour acts as infinitely heavy.
                 float massWeight = xj.w > 0.0 ? 2.0 * xi.w / (xi.w + xj.w) : 2.0;
                 float meanVolume = 2.0 * _RestSpacing * _RestSpacing * _RestSpacing / (densityI + densityJ);
                 dv += _ViscosityBlend * meanVolume * massWeight * Poly6(distanceSq)
-                    * (_Velocities[other].xyz - vi);
+                    * (_SortedVelocities[j].xyz - vi);
 
                 if (_Vorticity > 0.0)
-                    eta += Volume(other) * (_FluidVorticity[other].w - omegaI.w) * SpikyGradient(d, r);
+                    eta += Volume(j) * (_FluidVorticity[j].w - omegaI.w) * SpikyGradient(d, r);
 
                 if (tension > 0.0 && ((phase ^ otherPhase) & PHASE_GROUP_MASK) == 0)
                 {
                     float correction = 2.0 / (densityI + densityJ);
                     float massJ = xj.w > 0.0 ? 1.0 / xj.w : massI;
-                    float3 curvature = gasI || IsGas(otherPhase) ? 0.0 : normalI - _FluidNormals[other].xyz;
+                    float3 curvature = gasI || IsGas(otherPhase) ? 0.0 : normalI - _FluidNormals[j].xyz;
                     acceleration -= correction * tension * (massJ * Cohesion(r) * direction + curvature);
                 }
 
                 if (vortexForce && IsGas(otherPhase))
-                    acceleration += Volume(other) * Poly6(distanceSq) * cross(_GasStates[other].xyz, d);
+                    acceleration += Volume(j) * Poly6(distanceSq) * cross(_SortedGasStates[j].xyz, d);
             }
-            else if (_Adhesion > 0.0)
+            else
             {
                 // Fluid i attracted by solid j, or solid i by fluid j (the reaction, per unit mass of i).
                 float fluidMass = fluidI ? massI : (xj.w > 0.0 ? 1.0 / xj.w : 0.0);
@@ -531,20 +537,9 @@ void FluidVelocityDeltas(uint3 id : SV_DispatchThreadID)
         dv += _SubstepDt * acceleration;
         if (gasI && _GasDrag > 0.0)
             dv += (_Wind - vi) * (1.0 - exp(-_GasDrag * _SubstepDt * saturate(1.0 - densityI)));
+        if (any(dv != 0.0))
+            _Velocities[_SortedSlots[i]] = float4(vi + dv, 0.0);
     }
-    _FluidVelocityDeltas[slot] = float4(dv, 0.0);
-}
-
-[numthreads(THREAD_GROUP_SIZE, 1, 1)]
-void ApplyFluidVelocities(uint3 id : SV_DispatchThreadID)
-{
-    if (id.x >= _ActiveCount)
-        return;
-
-    uint slot = _ActiveSlots[id.x];
-    float3 dv = _FluidVelocityDeltas[slot].xyz;
-    if (any(dv != 0.0))
-        _Velocities[slot] += float4(dv, 0.0);
 }
 
 // Drains: fluid particles inside one of the boxes are taken out of the simulation. Their slots go to _DrainedList
@@ -674,11 +669,10 @@ float _DiffuseSolidDistance;   // 2r: diffuse particles keep the distance of a f
 float _DiffuseShapeDistance;   // r: and from shapes and the ground
 uint _DiffuseUseGrid;          // 0 while the solver has no particles: the grid is stale
 StructuredBuffer<uint> _CellStarts;
-StructuredBuffer<uint> _SortedSlots;
 uint _TableSize;
 float _InvCellSize;
 StructuredBuffer<DiffuseParticle> _DiffuseWrites;  // new diffuse particles, see WriteDiffuseParticles
-StructuredBuffer<float4> _StepStart;               // positions at the start of the step (Particles.compute)
+StructuredBuffer<float4> _SortedStepStart;         // positions at the start of the step, per sorted index
 uint _DiffuseWriteCount;
 uint _DiffuseWriteStart;
 
@@ -780,31 +774,30 @@ void AdvectDiffuse(uint3 id : SV_DispatchThreadID)
             uint end = _CellStarts[bucket + 1];
             for (uint k = _CellStarts[bucket]; k < end; k++)
             {
-                uint slot = _SortedSlots[k];
-                float3 d = p.position - _Positions[slot].xyz;
+                float3 d = p.position - _SortedPositions[k].xyz;
                 float distanceSq = dot(d, d);
-                int phase = _Phases[slot];
+                int phase = _SortedPhases[k];
                 if (IsFluid(phase))
                 {
                     if (distanceSq < h2)
                     {
                         float w = Poly6(distanceSq);
                         weightSum += w;
-                        velocitySum += w * _Velocities[slot].xyz;
+                        velocitySum += w * _SortedVelocities[k].xyz;
                         // Every writer writes 1; read first to spare the writes.
-                        if (NeedsSmoke(phase) && _GasSmoke[slot] == 0u)
-                            _GasSmoke[slot] = 1u;
+                        if (NeedsSmoke(phase) && _GasSmoke[_SortedSlots[k]] == 0u)
+                            _GasSmoke[_SortedSlots[k]] = 1u;
                     }
                 }
                 else if (solidCount < DIFFUSE_MAX_SOLIDS)
                 {
                     // Kept if the solid's way through the step comes within reach.
-                    float3 from = _StepStart[slot].xyz;
-                    float3 path = _Positions[slot].xyz - from;
+                    float3 from = _SortedStepStart[k].xyz;
+                    float3 path = _SortedPositions[k].xyz - from;
                     float t = saturate(dot(p.position - from, path) / max(dot(path, path), 1e-20));
                     float3 gap = p.position - (from + t * path);
                     if (dot(gap, gap) < reachSq)
-                        solids[solidCount++] = slot;
+                        solids[solidCount++] = k;
                 }
             }
         }
@@ -828,9 +821,9 @@ void AdvectDiffuse(uint3 id : SV_DispatchThreadID)
         uint entered = 0;        // bit s: sphere s counts
         for (uint s = 0; s < solidCount; s++)
         {
-            uint slot = solids[s];
-            float3 now = p.position - _Positions[slot].xyz;
-            float3 before = start - _StepStart[slot].xyz;
+            uint solid = solids[s];
+            float3 now = p.position - _SortedPositions[solid].xyz;
+            float3 before = start - _SortedStepStart[solid].xyz;
             float3 path = now - before;
             float t = saturate(-dot(before, path) / max(dot(path, path), 1e-20));
             float3 closest = before + t * path;
@@ -863,10 +856,10 @@ void AdvectDiffuse(uint3 id : SV_DispatchThreadID)
         {
             if ((entered & (1u << e)) == 0)
                 continue;
-            uint slot = solids[e];
-            float3 d = p.position - _Positions[slot].xyz;
+            uint solid = solids[e];
+            float3 d = p.position - _SortedPositions[solid].xyz;
             float b = dot(n, d);
-            if (b < 0.0 && (round > 0 || dot(n, start - _StepStart[slot].xyz) <= 0.0))
+            if (b < 0.0 && (round > 0 || dot(n, start - _SortedStepStart[solid].xyz) <= 0.0))
                 continue;
             float discriminant = b * b - (dot(d, d) - solidSq);
             if (discriminant > 0.0)

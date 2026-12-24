@@ -164,7 +164,6 @@ namespace UnifiedSolver
         public static readonly int FluidLambdas = Shader.PropertyToID("_FluidLambdas");
         public static readonly int FluidNormals = Shader.PropertyToID("_FluidNormals");
         public static readonly int FluidVorticity = Shader.PropertyToID("_FluidVorticity");
-        public static readonly int FluidVelocityDeltas = Shader.PropertyToID("_FluidVelocityDeltas");
         public static readonly int FluidBoundary = Shader.PropertyToID("_FluidBoundary");
         public static readonly int RestSpacing = Shader.PropertyToID("_RestSpacing");
         public static readonly int BoundaryCoefficient = Shader.PropertyToID("_BoundaryCoefficient");
@@ -208,6 +207,13 @@ namespace UnifiedSolver
         public static readonly int DiffuseUseGrid = Shader.PropertyToID("_DiffuseUseGrid");
         public static readonly int CellStarts = Shader.PropertyToID("_CellStarts");
         public static readonly int SortedSlots = Shader.PropertyToID("_SortedSlots");
+        public static readonly int SortedCount = Shader.PropertyToID("_SortedCount");
+        public static readonly int SortedPositions = Shader.PropertyToID("_SortedPositions");
+        public static readonly int SortedPrevPositions = Shader.PropertyToID("_SortedPrevPositions");
+        public static readonly int SortedStepStart = Shader.PropertyToID("_SortedStepStart");
+        public static readonly int SortedVelocities = Shader.PropertyToID("_SortedVelocities");
+        public static readonly int SortedPhases = Shader.PropertyToID("_SortedPhases");
+        public static readonly int SortedGasStates = Shader.PropertyToID("_SortedGasStates");
         public static readonly int TableSize = Shader.PropertyToID("_TableSize");
         public static readonly int InvCellSize = Shader.PropertyToID("_InvCellSize");
     }
