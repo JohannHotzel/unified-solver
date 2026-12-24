@@ -32,11 +32,16 @@ namespace UnifiedSolver.Tests
         // middle of the free edge moves out of plane with a standard deviation of at least 1 cm. Without wind the
         // flag folds down against the pole and its centroid stays below 0.525 m. Throughout: no NaN, no edge longer
         // than 1.1 x its rest length, no particle faster than 3 x the wind speed.
-        [TestCase(8f)]
-        [TestCase(0f)]
-        public void Flag_StreamsAndFluttersOnlyInTheWind(float windSpeed)
+        // The second pair of cases is the configuration of the sample scene, with the same bounds.
+        [TestCase(8f, 1f / 60f, 32, 1)]
+        [TestCase(0f, 1f / 60f, 32, 1)]
+        [TestCase(8f, 0.02f, 30, 2)]
+        [TestCase(0f, 0.02f, 30, 2)]
+        public void Flag_StreamsAndFluttersOnlyInTheWind(float windSpeed, float timeStep, int substeps,
+            int iterations)
         {
-            var settings = SolverTestUtility.Settings(substeps: 32);
+            var settings = SolverTestUtility.Settings(substeps, iterations);
+            settings.timeStep = timeStep;
             settings.gravity = new Vector3(0f, -G, 0f);
             settings.wind = new Vector3(windSpeed, 0f, 0f);
             settings.groundPlane = true;
@@ -67,7 +72,7 @@ namespace UnifiedSolver.Tests
             using var flag = new ClothInstance(core, topology, meshToSolver, cloth, pinned);
 
             var all = new ParticleState[core.ParticleCapacity];
-            const int steps = 360;
+            int steps = Mathf.RoundToInt(6f / timeStep);
             float centroidSum = 0f;
             float zSum = 0f, zSquareSum = 0f;
             int samples = 0;
@@ -131,13 +136,19 @@ namespace UnifiedSolver.Tests
         // 0.05 m/s); no edge is longer than 1.1 x its rest length; it hangs on the bunny (highest particle no lower
         // than 0.1 m below the bunny's top); and self-collision holds: fewer than 0.5 % of the particles have a
         // particle that is not a mesh neighbour (rest distance >= 1.1 x 2r) closer than r.
-        [Test]
-        public void Cloth_DrapesOverTheBunny()
+        // The second case is the configuration of the sample scene, with the same bounds. Two iterations in half the
+        // substeps, because with one a fold can keep fluttering by 0.5 mm at about 12 Hz, whatever the time step: of
+        // six start positions a few millimetres apart, 48 substeps of 1/60 s came to rest from two, 60 substeps of
+        // 0.02 s from three and 30 substeps with 2 iterations from five.
+        [TestCase(1f / 60f, 48, 1)]
+        [TestCase(0.02f, 30, 2)]
+        public void Cloth_DrapesOverTheBunny(float timeStep, int substeps, int iterations)
         {
             var sdf = AssetDatabase.LoadAssetAtPath<SolverSdf>(BunnySdfPath);
             Assert.That(sdf, Is.Not.Null, "bunny SDF asset");
 
-            var settings = SolverTestUtility.Settings(substeps: 48);
+            var settings = SolverTestUtility.Settings(substeps, iterations);
+            settings.timeStep = timeStep;
             settings.gravity = new Vector3(0f, -G, 0f);
             settings.damping = 2f;
             settings.groundPlane = true;
@@ -162,7 +173,8 @@ namespace UnifiedSolver.Tests
             clothSettings.drag = 0.6f;
             using var cloth = new ClothInstance(core, topology, meshToSolver, clothSettings, new int[0]);
 
-            for (int step = 0; step < 360; step++)
+            int steps = Mathf.RoundToInt(6f / timeStep);
+            for (int step = 0; step < steps; step++)
                 core.Step();
 
             var all = new ParticleState[core.ParticleCapacity];

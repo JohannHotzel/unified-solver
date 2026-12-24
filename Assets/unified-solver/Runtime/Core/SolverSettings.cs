@@ -48,16 +48,20 @@ namespace UnifiedSolver
 
         static readonly Vector3 DefaultGravity = new(0f, -9.81f, 0f);
 
+        /// <summary>Default time step in seconds; all sample scenes use it.</summary>
+        public const float DefaultTimeStep = 0.02f;
+
         [Header("Time stepping")]
         [Tooltip("Fixed simulation step in seconds. Collision detection runs once per step, followed by all substeps.")]
         [Range(MinTimeStep, MaxTimeStep)]
-        public float timeStep = 1f / 60f;
+        public float timeStep = DefaultTimeStep;
 
         [Tooltip("Substeps per step. More substeps are more effective than more iterations (Small Steps).")]
         [Range(1, MaxSubsteps)]
-        public int substeps = 8;
+        public int substeps = 10;
 
-        [Tooltip("Constraint iterations per substep. 1 is the Small Steps default.")]
+        [Tooltip("Constraint iterations per substep. 1 is the Small Steps default. Fluids and gases need several: " +
+            "with 1 they blow apart at any substep count, 3 substeps of 4 iterations hold at 0.02 s.")]
         [Range(1, MaxIterations)]
         public int iterations = 1;
 
@@ -218,7 +222,7 @@ namespace UnifiedSolver
         /// <summary>Clamps all values into their valid ranges. NaN or infinity falls back to the default.</summary>
         public void Validate()
         {
-            timeStep = float.IsNaN(timeStep) ? 1f / 60f : Mathf.Clamp(timeStep, MinTimeStep, MaxTimeStep);
+            timeStep = float.IsNaN(timeStep) ? DefaultTimeStep : Mathf.Clamp(timeStep, MinTimeStep, MaxTimeStep);
             substeps = Mathf.Clamp(substeps, 1, MaxSubsteps);
             iterations = Mathf.Clamp(iterations, 1, MaxIterations);
             relaxation = float.IsNaN(relaxation) ? 1f : Mathf.Clamp(relaxation, MinRelaxation, MaxRelaxation);

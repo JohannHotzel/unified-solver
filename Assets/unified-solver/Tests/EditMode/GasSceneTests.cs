@@ -17,12 +17,12 @@ namespace UnifiedSolver.Tests
         [SetUp]
         public void RequireComputeShaders() => SolverTestUtility.RequireComputeShaders();
 
-        /// <summary>Flex Table 1, "Smoke": two steps of 1/120 s per frame of 1/60 s with 6 iterations.</summary>
-        static SolverSettings SmokeSettings(int maxParticles, int maxDiffuse) => new()
+        static SolverSettings SmokeSettings(int maxParticles, int maxDiffuse, float timeStep, int substeps,
+            int iterations) => new()
         {
-            timeStep = 1f / 120f,
-            substeps = 1,
-            iterations = 6,
+            timeStep = timeStep,
+            substeps = substeps,
+            iterations = iterations,
             maxParticles = maxParticles,
             maxDiffuseParticles = maxDiffuse,
             particleRadius = R,
@@ -46,14 +46,17 @@ namespace UnifiedSolver.Tests
         ///  - A8 gas speeds: 99.9th percentile at most √(2 b g H) = 2.51 m/s, fastest at most 3.76 m/s;
         ///  - A9 incompressible as PBF Fig. 4: maximum density at most 1.15, mean compression at most 0.0155;
         ///  - A10 the mean smoke position stays within 0.1 W of the axis in x and z.
+        /// The first case is Flex Table 1, "Smoke": two steps of 1/120 s per frame of 1/60 s with 6 iterations. The
+        /// second is the sample scene's solver, one step of 0.02 s per frame with 3 substeps of 4 iterations.
         /// </summary>
-        [Test]
-        public void ClosedBox_SmokePlumeRisesAndSpreads()
+        [TestCase(1f / 120f, 1, 6, 2)]
+        [TestCase(0.02f, 3, 4, 1)]
+        public void ClosedBox_SmokePlumeRisesAndSpreads(float timeStep, int substeps, int iterations, int stepsPerFrame)
         {
             const int nx = 32, ny = 32, nz = 16;
             const float w = nx * 2f * R, h = ny * 2f * R, d = nz * 2f * R;
             const float seconds = 4f;
-            SolverSettings settings = SmokeSettings(nx * ny * nz, 65536);
+            SolverSettings settings = SmokeSettings(nx * ny * nz, 65536, timeStep, substeps, iterations);
             settings.staticFriction = 0f;
             settings.dynamicFriction = 0f;
             settings.gasBuoyancy = 0.5f;
@@ -83,7 +86,7 @@ namespace UnifiedSolver.Tests
             var planes = new List<Vector4>(GroundAndWalls(0.5f * w, 0.5f * d)) { new(0f, -1f, 0f, h) };
             var particles = new ParticleState[core.ParticleCapacity];
             var diffuse = new DiffuseParticle[core.DiffuseParticleCapacity];
-            const float frame = 1f / 60f;
+            float frame = timeStep * stepsPerFrame;
             int frames = Mathf.RoundToInt(seconds / frame);
             int checkEvery = Mathf.RoundToInt(0.5f / frame);
             float worstP999 = 0f, fastest = 0f, worstDensity = 0f, worstCompression = 0f, worstCovered = 1f;
@@ -92,8 +95,8 @@ namespace UnifiedSolver.Tests
             for (int f = 1; f <= frames; f++)
             {
                 smoke.Advance(frame, heaterCenter, heaterHalf, Quaternion.identity);
-                core.Step();
-                core.Step();
+                for (int s = 0; s < stepsPerFrame; s++)
+                    core.Step();
                 if (f % checkEvery != 0)
                     continue;
 
@@ -213,8 +216,26 @@ namespace UnifiedSolver.Tests
         [Test]
         public void SmokeAndCloth_InteractBothWays()
         {
-            SceneResult withJet = RunSmokeAndCloth(jet: true);
-            SceneResult withoutJet = RunSmokeAndCloth(jet: false);
+            SceneResult withJet = RunSmokeAndCloth(true, 1f / 120f, 1, 6, 2);
+            SceneResult withoutJet = RunSmokeAndCloth(false, 1f / 120f, 1, 6, 2);
+            CheckSmokeAndCloth(withJet, withoutJet);
+            Assert.That(withoutJet.meanClothX - withJet.meanClothX, Is.GreaterThanOrEqualTo(0.02f), "B6: plume pushes");
+        }
+
+        /// <summary>
+        /// The same scene with the sample scene's solver, one step of 0.02 s per frame with 3 substeps of 6 iterations,
+        /// against the same bounds except B6, which the scene misses at Flex's rate already (ROADMAP, phase 8). It is
+        /// reported.
+        /// </summary>
+        [Test]
+        public void SmokeAndCloth_HoldsAtTheTimeStepOfTheSample()
+        {
+            CheckSmokeAndCloth(RunSmokeAndCloth(true, 0.02f, 3, 6, 1), RunSmokeAndCloth(false, 0.02f, 3, 6, 1));
+        }
+
+        // B2 to B5 and B7; B1 is checked while the scene runs.
+        static void CheckSmokeAndCloth(SceneResult withJet, SceneResult withoutJet)
+        {
             Debug.Log($"SmokeAndCloth: gas with smoke {withJet.worstGasCovered:P2}, smoke with gas " +
                 $"{withJet.worstSmokeCovered:P2}, fastest {Mathf.Max(withJet.fastest, withoutJet.fastest):F2} m/s, " +
                 $"gas crossings {withJet.gasCrossings} of {withJet.gasNear}, smoke crossings {withJet.smokeCrossings} " +
@@ -229,7 +250,6 @@ namespace UnifiedSolver.Tests
             Assert.That(withJet.smokeNear, Is.GreaterThan(0), "B5: smoke reached the cloth");
             Assert.That(withJet.gasCrossings, Is.LessThanOrEqualTo(0.001 * withJet.gasNear), "B5: gas crossings");
             Assert.That(withJet.smokeCrossings, Is.LessThanOrEqualTo(0.01 * withJet.smokeNear), "B5: smoke crossings");
-            Assert.That(withoutJet.meanClothX - withJet.meanClothX, Is.GreaterThanOrEqualTo(0.02f), "B6: plume pushes");
             Assert.That(withoutJet.cubeMoved >= 0.1f || withoutJet.cubeTilted >= 45f, Is.True, "B7: cloth knocks tower");
         }
 
@@ -239,10 +259,11 @@ namespace UnifiedSolver.Tests
             public long gasCrossings, gasNear, smokeCrossings, smokeNear;
         }
 
-        static SceneResult RunSmokeAndCloth(bool jet)
+        static SceneResult RunSmokeAndCloth(bool jet, float timeStep, int substeps, int iterations,
+            int stepsPerFrame)
         {
             const float seconds = 5f;
-            SolverSettings settings = SmokeSettings(16384, 131072);
+            SolverSettings settings = SmokeSettings(16384, 131072, timeStep, substeps, iterations);
             settings.gasBuoyancy = 1f;
             settings.gasCooling = 0.5f;
             settings.gasDrag = 50f;
@@ -304,7 +325,7 @@ namespace UnifiedSolver.Tests
             var particles = new ParticleState[core.ParticleCapacity];
             var diffuse = new DiffuseParticle[core.DiffuseParticleCapacity];
 
-            const float frame = 1f / 60f;
+            float frame = timeStep * stepsPerFrame;
             int frames = Mathf.RoundToInt(seconds / frame);
             int checkEvery = Mathf.RoundToInt(0.25f / frame);
             double clothXSum = 0.0;
@@ -314,7 +335,7 @@ namespace UnifiedSolver.Tests
                 for (int f = 1; f <= frames; f++)
                 {
                     emitter?.Advance(frame, nozzle, along);
-                    for (int s = 0; s < 2; s++)
+                    for (int s = 0; s < stepsPerFrame; s++)
                     {
                         core.Step();
                         core.ReadParticles(particles);

@@ -308,11 +308,13 @@ namespace UnifiedSolver.Tests
         //  - compression of the stack (ideal top centre 1.9 m minus the measured one) below 20 mm, 1 % of its height,
         //  - every box tilted by less than 1° and drifted sideways by less than 5 mm.
         // The scaled stack must not be compressed more than the unscaled one (+1 mm); the unscaled one is reported.
-        [Test]
-        public void Stack_ComesToRest()
+        // The second case is the same at the time step of the sample scenes, with the same bounds.
+        [TestCase(1f / 60f, 16)]
+        [TestCase(0.02f, 20)]
+        public void Stack_ComesToRest(float timeStep, int substeps)
         {
-            StackResult unscaled = RunStack(0f);
-            StackResult scaled = RunStack(5f);
+            StackResult unscaled = RunStack(0f, timeStep, substeps);
+            StackResult scaled = RunStack(5f, timeStep, substeps);
             TestContext.WriteLine($"k = 0: {unscaled}");
             TestContext.WriteLine($"k = 5: {scaled}");
 
@@ -344,11 +346,12 @@ namespace UnifiedSolver.Tests
             public override string ToString() => $"{at2} | {at4}";
         }
 
-        static StackResult RunStack(float stackMassScale)
+        static StackResult RunStack(float stackMassScale, float timeStep, int substeps)
         {
             const int boxes = 10;
             const float size = 0.2f, gap = 1e-3f;
-            SolverSettings settings = Settings(16, gravity: true);
+            SolverSettings settings = Settings(substeps, gravity: true);
+            settings.timeStep = timeStep;
             settings.stackMassScale = stackMassScale;
             BodyShape box = BodyShape.Box(Vector3.one * size, R);
 
@@ -364,12 +367,13 @@ namespace UnifiedSolver.Tests
                 }
 
                 var result = new StackResult();
-                for (int step = 1; step <= 240; step++)
+                int steps = Mathf.RoundToInt(4f / timeStep);
+                for (int step = 1; step <= steps; step++)
                 {
                     core.Step();
-                    if (step == 120)
+                    if (step == steps / 2)
                         result.at2 = MeasureStack(core, bodies, starts, size, 2f);
-                    else if (step == 240)
+                    else if (step == steps)
                         result.at4 = MeasureStack(core, bodies, starts, size, 4f);
                 }
                 return result;

@@ -8,7 +8,7 @@ namespace UnifiedSolver.Samples
     /// Phase 2 sample, Flex Fig. 11: a sand castle of self-colliding particles. With position-based friction it stays
     /// a steep pile; without friction it flows apart.
     /// R rebuilds the castle, F toggles friction and rebuilds.
-    /// The scene's solver runs 16 substeps with stack mass scaling (see SandCastleTests for why).
+    /// The scene's solver runs 20 substeps per step of 0.02 s with stack mass scaling (see SandCastleTests for why).
     /// </summary>
     [RequireComponent(typeof(Solver))]
     public sealed class SandCastleSample : MonoBehaviour

@@ -608,7 +608,9 @@ MonoBehaviour:
   m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Rendering.ParticleRenderer
   color: {r: 1, g: 1, b: 1, a: 1}
   kinematicColor: {r: 0.15, g: 0.15, b: 0.15, a: 1}
+  fluidColor: {r: 0.2, g: 0.5, b: 1, a: 1}
   colorByGroup: 1
+  filter: 0
   sphereSegments: 12
   shadowCasting: 1
   receiveShadows: 1
@@ -628,20 +630,35 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Solver
   settings:
-    timeStep: 0.016666668
-    substeps: 16
+    timeStep: 0.02
+    substeps: 20
     iterations: 1
     relaxation: 1
     maxStepsPerFrame: 2
     maxParticles: 65536
+    maxDiffuseParticles: 65536
     particleRadius: 0.05
     gravity: {x: 0, y: -9.81, z: 0}
+    wind: {x: 0, y: 0, z: 0}
+    damping: 0
     groundPlane: 1
     maxDepenetrationSpeed: 1
     collisionMargin: 0.5
     staticFriction: 0.5
     dynamicFriction: 0.4
     stackMassScale: 0
+    fluidViscosity: 0.01
+    vorticityConfinement: 0
+    surfaceTension: 0
+    adhesion: 0
+    artificialPressure: 0
+    solidPressure: 1
+    fluidRelaxation: 0.01
+    gasBuoyancy: 0.5
+    gasCooling: 0
+    gasDrag: 50
+    gasTurbulence: 0
+    gasCohesion: 0
   autoSimulate: 1
 --- !u!4 &1828562368
 Transform:

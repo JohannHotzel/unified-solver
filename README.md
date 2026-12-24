@@ -37,6 +37,7 @@ XPBD with the Small Steps approach (n substeps, one iteration each).
      under the ceiling (Flex Fig. 14/15). P shows the gas particles, R starts again.
    - `09_SmokeAndCloth`: a jet of hot gas from a pipe and a cloth that swings down through it and knocks over a
      tower of cubes (Flex Fig. 16). P shows the gas particles, R starts again.
+   All samples run at a time step of 0.02 s, see [Time step](#time-step).
 3. To add a solver to your own scene: **GameObject → Unified Solver → Solver**. This creates a `Solver` and a
    `ParticleRenderer`. Add **Unified Solver → Solver Debug HUD** for statistics and live parameters (toggle with F1).
 
@@ -61,6 +62,28 @@ Particles collide when their groups differ, or when both have the self-collide f
 (`ParticlePhase.Make(group, ParticlePhase.SelfCollide)`). Contacts use one particle radius per solver
 (`SolverSettings.particleRadius`) and the friction coefficients in `SolverSettings`.
 
+## Time step
+
+A solver advances in fixed steps of `SolverSettings.timeStep`, 0.02 s by default and in all samples. Collision
+detection runs once per step, and each step is split into substeps with one or more iterations. How many a scene needs
+depends on what is in it. These settings are stable at 0.02 s:
+
+| Content | Substeps × iterations | Sample |
+|---|---|---|
+| Chains, light ropes | 10 × 1 | 01 |
+| Granular materials | 20 × 1 | 02, 03 |
+| Cloth | 30 × 2 | 04 |
+| Ropes with heavy ends | 60 × 1 | 04 |
+| Rigid bodies | 10 × 4 | 05 |
+| Soft and plastic bodies | 20 × 1 | 05 |
+| Water with bodies or balloons | 4 × 10 | 06 |
+| Water | 3 × 4 | 07 |
+| Gas and smoke | 3 × 4 | 08 |
+| Gas with cloth and bodies | 3 × 6 | 09 |
+
+The default of 10 × 1 suits chains, not fluids: with a single iteration they blow apart. Rendering shows the last step
+without interpolating between steps, so on a 60 Hz display about every sixth frame repeats the previous one.
+
 ## Cloth and ropes
 
 Add **Unified Solver → Cloth** to a child of a solver. It turns a mesh into cloth: every distinct vertex
@@ -83,7 +106,9 @@ solver's buffers. Under the hood they use `ClothInstance` and `RopeInstance`, wh
 Tips:
 - **Substeps.** Constraints are solved with Gauss-Seidel over graph colours, so stiff cloth works at moderate substep
   counts, but a stiff edge under a force F still stretches by about F h² / m per substep. Light cloth under large
-  loads needs more substeps (the sample's cloth uses 48).
+  loads needs more substeps (the sample's cloth uses 30 substeps with 2 iterations, its ropes 60 with 1).
+- **Two iterations calm folds.** With 1 iteration a fold of a resting sheet can keep fluttering by about 0.5 mm.
+  Half the substeps with 2 iterations cost the same number of constraint sweeps and come to rest more reliably.
 - **Damping.** `SolverSettings.damping` damps all velocities (1/s) and stands in for the internal friction of fabric;
   it does not change resting shapes, unlike the damping in the cloth and rope settings.
 - **Resolution.** Particles cover the surface only if mesh edges are at most 2 × the particle radius.
@@ -109,7 +134,7 @@ Under the hood the component uses `BodyShape` and `BodyInstance`, which also wor
 
 Tips:
 - **Iterations.** Rigid bodies resting on each other need a few iterations per substep: a pile of rings in the
-  sample uses 8 substeps × 4 iterations. With 1 iteration, piles slowly sink into each other.
+  sample uses 10 substeps × 4 iterations. With 1 iteration, piles slowly sink into each other.
 - **Soft bodies want 1 iteration.** More iterations make them stiffer than their compliance.
 - **Soft bodies sag** by about (particles / particles touching the ground) × g × compliance. Use small compliances
   (the sample's soft bunny uses 5e-5) and some `SolverSettings.damping` so they settle.
@@ -134,12 +159,12 @@ relaxation of the density constraint. A `ParticleRenderer` draws fluid in its ow
 fluid only when bodies and cloth draw themselves. For a liquid surface, see [Fluid rendering](#fluid-rendering).
 
 Tips:
-- **Steps, not substeps.** Neighbours are found once per step, at the positions the particles would reach without
-  constraints, so fluids want steps rather than substeps:
-  - 2 steps per frame of 1/60 s (a time step of 1/120 s, 1 substep) with 4 iterations, as in scene 07, hold a
-    dam break 0.45 m deep;
-  - the density tests use 4 steps with 10 iterations;
-  - with 3 iterations at 2 steps per frame, deep water became unstable.
+- **Substeps and iterations.** Fluids need several iterations in every substep, and a few substeps per step:
+  - 3 substeps with 4 iterations at a time step of 0.02 s, as in scene 07, hold a dam break 0.45 m deep;
+  - 4 substeps with 10 iterations, as in scene 06, keep a ball of water dropped into a pool within 1 % of the
+    rest density;
+  - 1 substep at 0.02 s is too coarse: with 4 iterations the water explodes, with 10 it keeps throwing drops;
+  - 1 iteration per substep, the setting for ropes and granular materials, blows fluids apart at any substep count.
 - **Surface tension** of Akinci's γ = 1 is meant for millimetre particles. Its accelerations do not shrink with the
   particle size, so centimetre particles want γ ≤ 0.1 (the sample uses 0.05). Stronger tension pulls thin streams
   apart and back into the emitter.
@@ -184,10 +209,9 @@ Tips:
   about 0.25 particles below the surface start to show through.
 - **Half resolution** (the default) is about four times cheaper and smooths further for the same number of
   iterations.
-- **Performance:** the fluid pass is cheaper than the solver, and the solver costs per step. Halving the steps per
-  second halves its cost. Scene 07 runs 17.8k particles at 120 steps per second, which costs the solver less than
-  12k at 240. A frame drops the steps it has no time for, so keep a step well below the frame time divided by the
-  steps per frame.
+- **Performance:** the fluid pass is cheaper than the solver. The solver's cost grows with substeps × iterations per
+  second, plus one neighbour search per step. A frame drops the steps it has no time for, so a step has to fit into
+  a frame.
 
 ## Gases and smoke
 
@@ -220,7 +244,9 @@ buffer. Under the hood the components use `GasEmitter` and `SmokeSource`. `Solve
 `ReadDiffuseParticles` work on the smoke directly.
 
 Tips:
-- **Steps:** scenes 08 and 09 use Flex's smoke configuration, 2 steps of 1/120 s per frame with 6 iterations.
+- **Steps:** at a time step of 0.02 s, scene 08 uses 3 substeps with 4 iterations and scene 09, where gas and cloth
+  meet, 3 substeps with 6. Flex's 2 steps of 1/120 s per frame with 6 iterations work too. With 1 substep at 0.02 s
+  the cloth swings as if through honey and gets tangled.
 - **Smoke costs about as much as the gas:** 65 536 smoke particles take about as long per step as 16 384 gas
   particles.
 - **Removal without smoke needs enough smoke.** A low smoke rate thins out the plume. Leave it off for gas that fills

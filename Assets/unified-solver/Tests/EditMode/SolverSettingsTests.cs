@@ -68,7 +68,7 @@ namespace UnifiedSolver.Tests
 
             settings.Validate();
 
-            Assert.That(settings.timeStep, Is.EqualTo(1f / 60f));
+            Assert.That(settings.timeStep, Is.EqualTo(SolverSettings.DefaultTimeStep));
             Assert.That(settings.relaxation, Is.EqualTo(1f));
             Assert.That(settings.particleRadius, Is.EqualTo(0.05f));
             Assert.That(settings.gravity, Is.EqualTo(new UnityEngine.Vector3(0f, -9.81f, 0f)));

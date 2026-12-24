@@ -177,6 +177,7 @@ MonoBehaviour:
     lift: 0
     pressure: 0.75
     volumeCompliance: 0
+    tearForce: 0
   pinRegions: []
   style:
     color: {r: 0.95, g: 0.75, b: 0.2, a: 1}
@@ -459,6 +460,7 @@ MonoBehaviour:
     lift: 0.6
     pressure: 0
     volumeCompliance: 0
+    tearForce: 0
   pinRegions:
   - m_Center: {x: -0.75, y: 0, z: 0}
     m_Extent: {x: 0.01, y: 0.05, z: 0.55}
@@ -737,12 +739,13 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Solver
   settings:
-    timeStep: 0.016666668
-    substeps: 48
+    timeStep: 0.02
+    substeps: 60
     iterations: 1
     relaxation: 1
     maxStepsPerFrame: 2
     maxParticles: 256
+    maxDiffuseParticles: 65536
     particleRadius: 0.025
     gravity: {x: 0, y: -9.81, z: 0}
     wind: {x: 0, y: 0, z: 0}
@@ -753,6 +756,18 @@ MonoBehaviour:
     staticFriction: 0.5
     dynamicFriction: 0.4
     stackMassScale: 0
+    fluidViscosity: 0.01
+    vorticityConfinement: 0
+    surfaceTension: 0
+    adhesion: 0
+    artificialPressure: 0
+    solidPressure: 1
+    fluidRelaxation: 0.01
+    gasBuoyancy: 0.5
+    gasCooling: 0
+    gasDrag: 50
+    gasTurbulence: 0
+    gasCohesion: 0
   autoSimulate: 1
 --- !u!4 &721995990
 Transform:
@@ -1040,12 +1055,13 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Solver
   settings:
-    timeStep: 0.016666668
-    substeps: 48
-    iterations: 1
+    timeStep: 0.02
+    substeps: 30
+    iterations: 2
     relaxation: 1
     maxStepsPerFrame: 2
     maxParticles: 8192
+    maxDiffuseParticles: 65536
     particleRadius: 0.025
     gravity: {x: 0, y: -9.81, z: 0}
     wind: {x: 0, y: 0, z: 0}
@@ -1056,6 +1072,18 @@ MonoBehaviour:
     staticFriction: 0.5
     dynamicFriction: 0.4
     stackMassScale: 0
+    fluidViscosity: 0.01
+    vorticityConfinement: 0
+    surfaceTension: 0
+    adhesion: 0
+    artificialPressure: 0
+    solidPressure: 1
+    fluidRelaxation: 0.01
+    gasBuoyancy: 0.5
+    gasCooling: 0
+    gasDrag: 50
+    gasTurbulence: 0
+    gasCohesion: 0
   autoSimulate: 1
 --- !u!4 &1828562368
 Transform:
@@ -1133,6 +1161,7 @@ MonoBehaviour:
     lift: 0
     pressure: 0
     volumeCompliance: 0
+    tearForce: 0
   pinRegions: []
   style:
     color: {r: 0.35, g: 0.55, b: 0.85, a: 1}

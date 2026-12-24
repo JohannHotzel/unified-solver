@@ -63,10 +63,11 @@ not block the next one. Details are in the phase sections, and the bounds of fai
   overlap is named for both tests, so one work package may fix both.
 - **Ball drop (phase 6)** fails now and then: "a particle left the box". When the crater closes (t ≈ 1.25 s), a jet
   throws single particles at 8–9 m/s up to 5 m high, over the 4 m walls. It is the same with both neighbour searches
-  (5 runs each, one each with a particle outside). Open whether the jet is physical (a Worthington jet) or an
+  (5 runs each, one each with a particle outside) and at a time step of 0.02 s (3 of 6 runs, against 2 of 6 at
+  1/240 s). Open whether the jet is physical (a Worthington jet) or an
   artefact of the solver.
 - **Smoke and cloth, B6 (phase 8)** fails: the plume pushes the hanging cloth away by 0.7–0.8 cm, against the 2 cm
-  required.
+  required. At a time step of 0.02 s it is 0.1–0.2 cm.
   - The jet's momentum flux at the nozzle is about 0.03 N, a quarter of the cloth's weight (0.12 N).
   - The drag (k = 50/s) takes most of it within about 0.3 m, which is where the cloth hangs.
   - Possible fixes: a wider, faster or closer jet in the test scene, which would be a redesign of the test, or less
@@ -82,6 +83,13 @@ not block the next one. Details are in the phase sections, and the bounds of fai
     (3.5 m/s, 3 cm per step).
   - Possible fix: take the contact normal from the position at the start of the substep, where the particle was
     still outside (like Flex's contact planes), instead of the nearest face of the current position.
+- **Fluids blow apart with 1 iteration per substep** (follow-up after phase 8), at any substep count tried: the bath of
+  scene 07 reached 34 m/s with 10 × 1 at 0.02 s and 41 m/s with 8 × 1 at 1/60 s. Since the default settings have 1
+  iteration, a fluid added to a new solver explodes until the iterations are raised. Possible fixes: a warning, or a
+  minimum number of iterations as soon as a solver holds fluid.
+- **No interpolation between steps** (follow-up after phase 8). At 50 steps per second on a 60 Hz display about every
+  sixth frame repeats the last one, which can look like a slight judder. Possible fix: draw positions interpolated
+  between the last two steps, at the price of one step of latency.
 - **3 density iterations at 2 steps per frame are unstable in deep water** (follow-up after phase 7).
   - A column 0.45 m high (22 layers of r = 1 cm) blew up at its bottom after 0.1 s, with either neighbour search
     and also with a fluid relaxation of up to 0.3.
@@ -98,7 +106,9 @@ not block the next one. Details are in the phase sections, and the bounds of fai
 
 **Ropes and cloth (phase 4)**
 - **Rope snap-back** after a break: the residual stretch is released like a rubber band. More substeps reduce it.
-- **Drape micro-jitter** where a sheet touches itself: a few particles keep moving at mm/s.
+- **Folds of a resting sheet can keep fluttering** (updated in the follow-up after phase 8): about ten particles move
+  by 0.5 mm at 12 Hz, up to 0.16 m/s. Self-collision, friction and the time step are not the cause. With 2
+  iterations per substep it is rare (1 of 12 runs instead of about half), not gone.
 - **Coarse meshes are not closed for collisions:** mesh edges must be at most 2r.
 - **End weights are drawn at the particle radius**, so they look small.
 
@@ -1463,6 +1473,58 @@ gas carries along (diffuse particles).
     - the gas is removed without smoke;
     - B6 is measured in the jet's direction;
     - drained gas is handed back before every coverage check, so it is not counted as gas.
+
+#### Follow-up after phase 8: every scene at a time step of 0.02 s
+
+All simulations have to be stable at a time step of 0.02 s (requirement of 2026-12-24). The scenes ran at 1/60, 1/120
+and 1/240 s before. Only the step was raised at first, then substeps and iterations until the motion matched the old
+settings again:
+
+| Scene | Before | Now, at 0.02 s | Measured in play mode, before → now |
+|---|---|---|---|
+| 00 Empty | 1/60 s, 8 × 1 | 10 × 1 | empty |
+| 01 Chains | 1/60 s, 8 × 1 | 10 × 1 | fastest 12.0 → 12.8 m/s |
+| 02 Sand castle | 1/60 s, 16 × 1 | 20 × 1 | at rest, 1.35 m high in both |
+| 03 Colliders | 1/60 s, 16 × 1 | 20 × 1 | at most 12 → 10 overlapping pairs |
+| 04 Ropes | 1/60 s, 48 × 1 | 60 × 1 | fastest 10.9 → 8.5 m/s |
+| 04 Cloth | 1/60 s, 48 × 1 | 30 × 2 | fastest 35 → 29 m/s |
+| 05 Rigid bodies | 1/60 s, 8 × 4 | 10 × 4 | at rest after 5 s: 0.10 → 0.03 m/s |
+| 05 Soft bodies | 1/60 s, 16 × 1 | 20 × 1 | at rest in both |
+| 06 Tank | 1/240 s, 1 × 10 | 4 × 10 | densest 1.002 → 1.004 ρ0 |
+| 06 Balloon | 1/60 s, 3 × 12 | 4 × 10 | holds until pulled, then empties, in both |
+| 07 Bath | 1/120 s, 1 × 4 | 3 × 4 | densest 1.067 → 1.046 ρ0 |
+| 08 Smoke room | 1/120 s, 1 × 6 | 3 × 4 | densest 1.019 → 1.023 ρ0 |
+| 09 Smoke and cloth | 1/120 s, 1 × 6 | 3 × 6 | overlapping pairs 29 → 4, cloth 2.6 m/s in both |
+
+"Overlapping" is a pair closer than 0.8 · 2r. Ropes and cloth swing chaotically, so their top speeds vary from run to run.
+No NaN and no errors in any scene.
+
+- **Substeps make up for the longer step,** not the number of steps: with neighbours found at the predicted positions,
+  one step of 0.02 s with 3 substeps does as well as Flex's two steps per frame. A drape of 60 substeps per 0.02 s and
+  one of 30 per 0.01 s printed the same speeds.
+- **1 substep at 0.02 s is not enough:**
+  - the bath with 1 × 4 exploded (99.9 % of the speeds below 6.6 m/s, density 1.36 ρ0), and with 1 × 10 kept
+    throwing drops;
+  - the cloth of scene 09 with 1 × 6 swung at 1.6 instead of 2.6 m/s, with 355 overlapping pairs.
+- **Cloth with 2 iterations.** The drape test at 0.02 s failed its "at rest" bound with 60 × 1 (0.16 m/s against
+  0.05). A fold kept fluttering (see the open points). Six start positions a few millimetres apart showed that the
+  old test had been lucky: with 48 × 1 at 1/60 s only 2 of 6 came to rest, with 60 × 1 at 0.02 s 3 of 6, with 30 × 2
+  5 of 6. With damping of the bending constraints, 30 × 2 rested in 6 of 6 but 60 × 1 still in only 3; the damping
+  stays off. 20 × 3 stretched edges by up to 11.5 %, beyond the bound of 10 %.
+- **Smoke against moving cloth** was the doubt at this step, because the cloth of scene 09 moves about 5r per step and
+  the smoke's projection is made for 4r. The test passed in 5 of 5 runs, with 1 gas particle (of about 1100 near the
+  cloth per run) and 2 smoke particles (of about 20 000 per run) crossing in all five together. The bound for gas is
+  0.1 %, so 2 crossings in one run would fail it.
+- **The plume pushes the cloth even less** than at Flex's step: by 0.1–0.2 cm instead of 0.7–0.8 cm (B6, an open point).
+- **Test results:** 168 passed, 1 skipped, 3 failed. The failures are the open points from before: the ring pile, B6 of
+  the smoke and cloth scene, and the ball drop. The ball drop loses a particle over the wall as often with the new case
+  (3 of 6 runs) as with the old one (2 of 6).
+- **Test cases.** The acceptance scenes run at 0.02 s with the settings of the sample scenes as additional cases, with
+  unchanged bounds: sand castle, drum, flag, drape, box stack, ball drop, dam break, water balloon, closed smoke room,
+  smoke and cloth. The new smoke-and-cloth test does not assert B6, which fails at Flex's step already, but reports it.
+  `DamBreak_TwoStepsPerFrame_ThrowsNoParticles` is now `DamBreak_ThrowsNoParticles`. The pile of 1000 rings and the
+  floating balls, both open points, were not repeated at 0.02 s.
+- **Defaults** of `SolverSettings`: 0.02 s and 10 substeps (1/60 s and 8 before).
 
 ### Phase 9: Polish and extensions
 

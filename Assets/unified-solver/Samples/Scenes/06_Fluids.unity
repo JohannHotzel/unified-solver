@@ -774,6 +774,9 @@ MonoBehaviour:
   settings:
     density: 1000
     group: 3
+    gas: 0
+    temperature: 0
+    removeWithoutSmoke: 0
   velocity: {x: 0, y: 0, z: 0}
 --- !u!1 &844314056
 GameObject:
@@ -937,12 +940,13 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Solver
   settings:
-    timeStep: 0.004166667
-    substeps: 1
+    timeStep: 0.02
+    substeps: 4
     iterations: 10
     relaxation: 1
-    maxStepsPerFrame: 8
+    maxStepsPerFrame: 2
     maxParticles: 16384
+    maxDiffuseParticles: 65536
     particleRadius: 0.025
     gravity: {x: 0, y: -9.81, z: 0}
     wind: {x: 0, y: 0, z: 0}
@@ -960,6 +964,11 @@ MonoBehaviour:
     artificialPressure: 0
     solidPressure: 1
     fluidRelaxation: 0.01
+    gasBuoyancy: 0.5
+    gasCooling: 0
+    gasDrag: 50
+    gasTurbulence: 0
+    gasCohesion: 0
   autoSimulate: 1
 --- !u!114 &862000004
 MonoBehaviour:
@@ -1236,6 +1245,9 @@ MonoBehaviour:
   settings:
     density: 1000
     group: 3
+    gas: 0
+    temperature: 0
+    removeWithoutSmoke: 0
   velocity: {x: 0, y: 0, z: 0}
 --- !u!1 &1095494251
 GameObject:
@@ -1415,12 +1427,13 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Solver
   settings:
-    timeStep: 0.016666668
-    substeps: 3
-    iterations: 12
+    timeStep: 0.02
+    substeps: 4
+    iterations: 10
     relaxation: 1
     maxStepsPerFrame: 2
     maxParticles: 2048
+    maxDiffuseParticles: 65536
     particleRadius: 0.025
     gravity: {x: 0, y: -9.81, z: 0}
     wind: {x: 0, y: 0, z: 0}
@@ -1438,6 +1451,11 @@ MonoBehaviour:
     artificialPressure: 0
     solidPressure: 1
     fluidRelaxation: 0.01
+    gasBuoyancy: 0.5
+    gasCooling: 0
+    gasDrag: 50
+    gasTurbulence: 0
+    gasCohesion: 0
   autoSimulate: 1
 --- !u!114 &1117943296
 MonoBehaviour:
@@ -2376,6 +2394,9 @@ MonoBehaviour:
   settings:
     density: 1000
     group: 3
+    gas: 0
+    temperature: 0
+    removeWithoutSmoke: 0
   velocity: {x: 0, y: 0, z: 0}
 --- !u!1 &1634158031
 GameObject:
@@ -3106,6 +3127,9 @@ MonoBehaviour:
   settings:
     density: 1000
     group: 3
+    gas: 0
+    temperature: 0
+    removeWithoutSmoke: 0
   speed: 1.5
   radius: 0.1
   maxParticles: 2000

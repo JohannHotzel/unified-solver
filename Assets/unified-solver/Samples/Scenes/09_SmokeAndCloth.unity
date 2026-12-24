@@ -553,10 +553,10 @@ MonoBehaviour:
   m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Solver
   settings:
     timeStep: 0.02
-    substeps: 1
+    substeps: 3
     iterations: 6
     relaxation: 1
-    maxStepsPerFrame: 4
+    maxStepsPerFrame: 2
     maxParticles: 16384
     maxDiffuseParticles: 131072
     particleRadius: 0.01

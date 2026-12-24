@@ -16,10 +16,9 @@ namespace UnifiedSolver.Samples
     ///   stops after 0.2 m (the first edge tears after about 0.1 m) and lets go 2 s later: a kinematic pull is
     ///   infinitely strong, and edges it overstretches while the tear runs (one edge per step) would snap back if it
     ///   let go at once. The pull is checked once per frame, so it can run up to one frame's steps longer.
-    /// The tank and the balloon live in two solvers with the configurations of the tests: the tank at 240 steps per
-    /// second with 10 iterations (Position Based Fluids), the balloon at 3 substeps of 12 iterations per 1/60 s
-    /// (Flex Table 1). T tears the balloon, R rebuilds everything. The water is drawn as a surface; P (a
-    /// <see cref="FluidViewToggle"/> in the scene) shows the particles instead.
+    /// The tank and the balloon live in two solvers, each at steps of 0.02 s with 4 substeps of 10 iterations. T tears
+    /// the balloon, R rebuilds everything. The water is drawn as a surface; P (a <see cref="FluidViewToggle"/> in the
+    /// scene) shows the particles instead.
     /// </summary>
     public sealed class FluidsSample : MonoBehaviour
     {

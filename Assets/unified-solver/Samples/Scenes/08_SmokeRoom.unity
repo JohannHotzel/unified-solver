@@ -986,11 +986,11 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: UnifiedSolver.Runtime::UnifiedSolver.Solver
   settings:
-    timeStep: 0.008333334
-    substeps: 1
-    iterations: 6
+    timeStep: 0.02
+    substeps: 3
+    iterations: 4
     relaxation: 1
-    maxStepsPerFrame: 4
+    maxStepsPerFrame: 2
     maxParticles: 16384
     maxDiffuseParticles: 65536
     particleRadius: 0.01

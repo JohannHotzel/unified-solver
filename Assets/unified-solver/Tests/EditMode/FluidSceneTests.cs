@@ -31,16 +31,20 @@ namespace UnifiedSolver.Tests
         ///  - no NaN, no particle outside the box;
         ///  - no energy gain: the total energy never exceeds its initial value by more than 1 % of the ball's drop
         ///    energy (vorticity confinement, the only force that adds energy, is off).
+        /// The second case is the tank of the sample scene: one step of 0.02 s per frame with 4 substeps of 10
+        /// iterations, 2 s as well, with the same bounds.
         /// </summary>
-        [Test]
-        public void BallDrop_StaysIncompressible()
+        [TestCase(1f / 240f, 1, 4, 120)]
+        [TestCase(0.02f, 4, 1, 100)]
+        public void BallDrop_StaysIncompressible(float timeStep, int substeps, int stepsPerFrame, int frames)
         {
             const float half = 1.2f;
             const int layers = 8;
             const float ballRadius = 0.6f;
             const float fall = 0.7f;
-            const int frames = 120;
             SolverSettings settings = PbfSettings(16384, R);
+            settings.timeStep = timeStep;
+            settings.substeps = substeps;
             using var core = new SolverCore(settings);
             core.SetColliders(Walls(half, half, 4f));
 
@@ -65,7 +69,7 @@ namespace UnifiedSolver.Tests
             var stopwatch = Stopwatch.StartNew();
             for (int frame = 1; frame <= frames; frame++)
             {
-                for (int s = 0; s < 4; s++)
+                for (int s = 0; s < stepsPerFrame; s++)
                     core.Step();
                 core.ReadParticles(particles);
                 List<Vector3> positions = Positions(particles, slots);
@@ -104,7 +108,7 @@ namespace UnifiedSolver.Tests
             TestContext.WriteLine($"{slots.Count} particles ({ball.Length} in the ball): peak max density " +
                 $"{peakMax:F4}, max in the last 20 frames {lateMax:F4}, peak mean compression {peakMean:F5}, " +
                 $"final {finalMean:F5}, energy gain {(maxEnergy - initialEnergy) / dropEnergy:F4} drop energies, " +
-                $"{stopwatch.Elapsed.TotalMilliseconds / (4 * frames):F2} ms/step");
+                $"{stopwatch.Elapsed.TotalMilliseconds / (stepsPerFrame * frames):F2} ms/step");
             TestContext.WriteLine($"For comparison, the Poly6 number density of PBF §3 (without walls): peak max " +
                 $"{poly6PeakMax:F4}, max in the last 20 frames {poly6LateMax:F4}");
 
@@ -134,20 +138,23 @@ namespace UnifiedSolver.Tests
         ///  - Walls that end at the ground let particles out. A particle pushed into such a wall deeper than its
         ///    height above the ground is nearest to the wall's bottom face, which pushes it under the wall (ROADMAP,
         ///    open points).
+        /// The second case is the solver of the fluid rendering scene: one step of 0.02 s per frame with 3 substeps of
+        /// 4 iterations, with the same bounds.
         /// </summary>
-        [Test]
-        public void DamBreak_TwoStepsPerFrame_ThrowsNoParticles()
+        [TestCase(1f / 120f, 1, 2, 180)]
+        [TestCase(0.02f, 3, 1, 150)]
+        public void DamBreak_ThrowsNoParticles(float timeStep, int substeps, int stepsPerFrame, int frames)
         {
             const float r = 0.01f;
             const float height = 0.45f;
             const float length = 0.5f;
             const float halfX = 0.8f;
             const float halfZ = 0.15f;
-            const int frames = 180;
-            const int stepsPerFrame = 2;
             SolverSettings settings = PbfSettings(16384, r);
-            settings.timeStep = 1f / 120f;
+            settings.timeStep = timeStep;
+            settings.substeps = substeps;
             settings.iterations = 4;
+            float frameTime = timeStep * stepsPerFrame;
             using var core = new SolverCore(settings);
             core.SetColliders(Walls(halfX, halfZ, 3f * height, below: 0.2f));
 
@@ -206,16 +213,16 @@ namespace UnifiedSolver.Tests
                     double compression = 0.0;
                     foreach (float rho in density)
                         compression += Mathf.Max(rho - 1f, 0f);
-                    TestContext.WriteLine($"t = {frame / 60f:F1} s: 99.9 % of the speeds below {percentile:F2} m/s, " +
-                        $"fastest {speeds[^1]:F2} m/s, highest particle {highest:F3} m, energy " +
+                    TestContext.WriteLine($"t = {frame * frameTime:F1} s: 99.9 % of the speeds below {percentile:F2} " +
+                        $"m/s, fastest {speeds[^1]:F2} m/s, highest particle {highest:F3} m, energy " +
                         $"{(energy - initialEnergy) / released:F4} released energies, max density {Max(density):F4}, " +
                         $"mean compression {compression / density.Length:F5}");
                 }
             }
 
             TestContext.WriteLine($"{slots.Count} particles, 2√(gH) = {frontSpeed:F2} m/s: 99.9th percentile of the " +
-                $"speeds peaks at {peakPercentile:F2} m/s (t = {peakFrame / 60f:F2} s), fastest {fastest:F2} m/s, " +
-                $"highest particle {highest:F3} m, {outsideFrames} frames with particles outside the tank, " +
+                $"speeds peaks at {peakPercentile:F2} m/s (t = {peakFrame * frameTime:F2} s), fastest {fastest:F2} " +
+                $"m/s, highest particle {highest:F3} m, {outsideFrames} frames with particles outside the tank, " +
                 $"energy gain {(maxEnergy - initialEnergy) / released:F4} released energies, " +
                 $"{stopwatch.Elapsed.TotalMilliseconds / (stepsPerFrame * frames):F2} ms/step");
 
@@ -527,18 +534,20 @@ namespace UnifiedSolver.Tests
         ///  - no NaN.
         /// Outside is a generalized winding number below 0.5 with respect to the intact triangles (Jacobson et al.
         /// 2013), which for the closed cloth is the exact winding number.
+        /// The second case is the sample scene's solver: steps of 0.02 s with 4 substeps of 10 iterations.
         /// </summary>
-        [Test]
-        public void WaterBalloon_HoldsItsFluidUntilTornOpen()
+        [TestCase(1f / 60f, 3, 12)]
+        [TestCase(0.02f, 4, 10)]
+        public void WaterBalloon_HoldsItsFluidUntilTornOpen(float dt, int substeps, int iterations)
         {
             const float r = 0.025f;
             const float balloonRadius = 0.33f;
-            const float dt = 1f / 60f;
+            int stepsPerSecond = Mathf.RoundToInt(1f / dt);
             var settings = new SolverSettings
             {
                 timeStep = dt,
-                substeps = 3,
-                iterations = 12,
+                substeps = substeps,
+                iterations = iterations,
                 maxParticles = 2048,
                 particleRadius = r,
                 gravity = new Vector3(0f, -G, 0f),
@@ -589,7 +598,7 @@ namespace UnifiedSolver.Tests
                 return outside;
             }
 
-            for (int step = 0; step < 120; step++)
+            for (int step = 0; step < 2 * stepsPerSecond; step++)
             {
                 core.Step();
                 core.ProcessBrokenConstraints();
@@ -620,7 +629,7 @@ namespace UnifiedSolver.Tests
 
             int firstTear = -1;
             var outsideAfterTear = new List<int>();
-            for (int step = 0; firstTear < 0 ? step < 120 : step < firstTear + 180; step++)
+            for (int step = 0; step < (firstTear < 0 ? 2 : 3) * stepsPerSecond + Math.Max(firstTear, 0); step++)
             {
                 for (int i = 0; i < states.Length; i++)
                 {
@@ -632,7 +641,7 @@ namespace UnifiedSolver.Tests
                 core.ProcessBrokenConstraints();
                 if (firstTear < 0 && balloon.TornEdgeCount > 0)
                     firstTear = step;
-                if (firstTear >= 0 && (step - firstTear + 1) % 60 == 0)
+                if (firstTear >= 0 && (step - firstTear + 1) % stepsPerSecond == 0)
                     outsideAfterTear.Add(Outside());
             }
 

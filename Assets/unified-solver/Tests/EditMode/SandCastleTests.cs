@@ -7,7 +7,7 @@ namespace UnifiedSolver.Tests
 {
     /// <summary>
     /// Acceptance test of phase 2, Flex Fig. 11: a sand castle of self-colliding particles. With position-based
-    /// friction it is still a steep pile after 300 frames; without friction it collapses. The bounds were fixed
+    /// friction it is still a steep pile after 5 s; without friction it collapses. The bounds were fixed
     /// before the first run:
     ///   friction:    slope atan(H / R95) >= 30°, every particle slower than 0.1 m/s at the end
     ///   no friction: slope below 15°
@@ -29,20 +29,23 @@ namespace UnifiedSolver.Tests
     {
         const float Radius = 0.75f;
         const float Height = 1.5f;
-        const int Frames = 300;
+        const float Seconds = 5f;
         const float G = 9.81f;
 
         [SetUp]
         public void RequireComputeShaders() => SolverTestUtility.RequireComputeShaders();
 
-        [TestCase(true)]
-        [TestCase(false)]
-        public void SandCastle_KeepsASteepPileOnlyWithFriction(bool friction)
+        // The second pair of cases is the configuration of the sample scene, with the same bounds.
+        [TestCase(true, 1f / 60f, 16)]
+        [TestCase(false, 1f / 60f, 16)]
+        [TestCase(true, 0.02f, 20)]
+        [TestCase(false, 0.02f, 20)]
+        public void SandCastle_KeepsASteepPileOnlyWithFriction(bool friction, float timeStep, int substeps)
         {
             var settings = new SolverSettings
             {
-                timeStep = 1f / 60f,
-                substeps = 16,
+                timeStep = timeStep,
+                substeps = substeps,
                 iterations = 1,
                 maxParticles = 4096,
                 particleRadius = 0.05f,
@@ -68,7 +71,8 @@ namespace UnifiedSolver.Tests
             double maxEnergyGain = 0.0;
             float maxSpeedEver = 0f;
             float minY = float.MaxValue;
-            for (int frame = 0; frame < Frames; frame++)
+            int frames = Mathf.RoundToInt(Seconds / timeStep);
+            for (int frame = 0; frame < frames; frame++)
             {
                 core.Step();
                 core.ReadParticles(all);

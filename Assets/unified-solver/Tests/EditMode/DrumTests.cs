@@ -28,11 +28,15 @@ namespace UnifiedSolver.Tests
         // - nothing escapes: every particle stays within R + 0.1 r of the axis and between the end caps;
         // - no NaN, and no particle is faster than the wall speed plus the speed of a fall through the drum,
         //   w R + sqrt(4 g R).
-        [TestCase(true)]
-        [TestCase(false)]
-        public void RotatingDrum_TiltsTheBedOnlyWithFriction(bool friction)
+        // The second pair of cases is the configuration of the sample scene, with the same bounds.
+        [TestCase(true, 1f / 60f, 16)]
+        [TestCase(false, 1f / 60f, 16)]
+        [TestCase(true, 0.02f, 20)]
+        [TestCase(false, 0.02f, 20)]
+        public void RotatingDrum_TiltsTheBedOnlyWithFriction(bool friction, float timeStep, int substeps)
         {
-            var settings = SolverTestUtility.Settings(substeps: 16);
+            var settings = SolverTestUtility.Settings(substeps);
+            settings.timeStep = timeStep;
             settings.maxParticles = 2048;
             settings.gravity = new Vector3(0f, -G, 0f);
             settings.staticFriction = friction ? 0.5f : 0f;
@@ -55,9 +59,9 @@ namespace UnifiedSolver.Tests
             var shapes = new SolverColliderShape[RotatingDrum.ShapeCount];
             var all = new ParticleState[core.ParticleCapacity];
             float dt = settings.timeStep;
-            const int settleSteps = 60;
-            const int spinSteps = 540;
-            const int measureFrom = 300;
+            int settleSteps = Mathf.RoundToInt(1f / dt);
+            int spinSteps = Mathf.RoundToInt(9f / dt);
+            int measureFrom = Mathf.RoundToInt(5f / dt);
             float maxSpeedBound = AngularSpeed * Radius + Mathf.Sqrt(4f * G * Radius);
             float maxSpeed = 0f;
             float tiltSum = 0f;
